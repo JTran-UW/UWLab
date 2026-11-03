@@ -189,6 +189,8 @@ class FlashSACRGB(FlashSACDemo):
         with torch.no_grad():
             feature = self._encode(obs, self.encoder)
         actions = super().act(self._feature_td(feature))
+        # the features carry no expert obs group, so the expert envs are applied here, on the raw obs
+        actions = self._apply_expert_envs(obs, actions)
         self._last_obs = obs  # the replay buffer stores raw pixels + state
         return actions
 
@@ -266,6 +268,8 @@ class FlashSACRGB(FlashSACDemo):
         if self.aux_group:
             losses["aux_state"] = self._aux_loss_sum / num_updates
             self._aux_loss_sum = 0.0
+        if self.expert_buffer is not None:
+            losses["expert_ratio"] = self.num_expert / self.replay_buffer._sample_batch_size
         return losses
 
     @torch.no_grad()
