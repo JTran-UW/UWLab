@@ -35,6 +35,10 @@ parser.add_argument("--logger", type=str, default=None, choices={"tensorboard", 
 parser.add_argument("--log_project_name", type=str, default=None, help="W&B project (default: experiment name).")
 parser.add_argument("--resume_path", type=str, default=None, help="Checkpoint to resume training from.")
 parser.add_argument(
+    "--reset_optimizers", action="store_true", default=False,
+    help="With --resume_path: load all weights but not the optimizers, LR schedulers or iteration (finetune from step 0).",
+)
+parser.add_argument(
     "--reset_action_scaling", action="store_true", default=False,
     help="With --resume_path: re-apply the env's current action bounds to the loaded actor (finetune with new bounds).",
 )
@@ -93,6 +97,8 @@ torch.set_float32_matmul_precision("high")
 @hydra_task_config(args_cli.task, args_cli.agent)
 def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: FlashSACRunnerCfg):
     """Train with FlashSAC."""
+    if args_cli.reset_optimizers and args_cli.resume_path is None:
+        raise ValueError("--reset_optimizers needs --resume_path")
     if args_cli.seed is not None:
         agent_cfg.seed = args_cli.seed
     if args_cli.max_iterations is not None:
@@ -156,7 +162,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: FlashSACRunnerCfg):
     if args_cli.resume_path is not None:
         resume_path = retrieve_file_path(args_cli.resume_path)
         print(f"[INFO] Loading model checkpoint from: {resume_path}")
-        runner.load(resume_path)
+        load_cfg = None
+        if args_cli.reset_optimizers:
+            load_cfg = {"actor": True, "critic": True, "optimizer": False, "iteration": False}
+        runner.load(resume_path, load_cfg=load_cfg)
         if args_cli.reset_action_scaling:
             old_scale = runner.alg.actor.action_scale.detach().clone()
             runner.alg.actor.set_action_scaling(env.action_bias.to(runner.alg.actor.action_scale.device),

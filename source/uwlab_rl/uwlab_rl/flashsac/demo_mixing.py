@@ -30,8 +30,11 @@ class ExpertBuffer:
         else:
             data = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
         meta = data.get("metadata", {})
-        for key, want in (("n_step", n_step), ("gamma", gamma), ("obs_groups", groups)):
+        for key, want in (("n_step", n_step), ("gamma", gamma)):
             assert meta.get(key) == want, f"expert buffer {path}: {key} {meta.get(key)!r} != run's {want!r}"
+        # the buffer may hold more groups than the run needs (e.g. aux_state after removing the aux loss)
+        missing = set(groups) - set(meta.get("obs_groups", []))
+        assert not missing, f"expert buffer {path}: obs_groups {meta.get('obs_groups')!r} lack the run's {sorted(missing)}"
         n = int(data["num_in_buffer"])
 
         def take(v: torch.Tensor) -> torch.Tensor:
@@ -83,9 +86,14 @@ class FlashSACDemo(FlashSAC):
         expert_policy_checkpoint: str = "",
         expert_policy_agent: str = "rsl_rl_cfg_entry_point",
         expert_obs_group: str = "policy",
+        expert_extra_groups: tuple[str, ...] = (),
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
+        # obs groups loaded from the expert buffer only (not stored online): split off each expert sample into
+        # self.expert_extras (observation rows of the expert part of the mini-batch)
+        self.expert_extra_groups = tuple(expert_extra_groups)
+        self.expert_extras = None
         # expert envs (set by expert_envs.attach_expert_envs, which needs the env)
         self.expert_policy_checkpoint, self.expert_policy_agent = expert_policy_checkpoint, expert_policy_agent
         self.expert_obs_group = expert_obs_group
@@ -102,7 +110,8 @@ class FlashSACDemo(FlashSAC):
             assert self.symmetry is None, "FlashSACDemo does not support symmetry augmentation"
             rb = self.replay_buffer
             self.expert_buffer = ExpertBuffer(
-                expert_buffer_path, expert_buffer_device or rb._device, self.n_steps, self.gamma, sorted(rb._store_groups),
+                expert_buffer_path, expert_buffer_device or rb._device, self.n_steps, self.gamma,
+                sorted(set(rb._store_groups) | set(self.expert_extra_groups)),
                 mmap=expert_buffer_mmap,
                 shard=(self.gpu_global_rank, self.gpu_world_size) if expert_buffer_shard and self.gpu_world_size > 1 else None,
             )
@@ -156,6 +165,7 @@ class FlashSACDemo(FlashSAC):
         return self._apply_expert_envs(obs, super().act_random(obs))
 
     def _sample_batch(self) -> dict:
+        self.expert_extras = None
         if self.expert_buffer is None:
             return super()._sample_batch()
         online = self.replay_buffer.sample()
@@ -164,6 +174,10 @@ class FlashSACDemo(FlashSAC):
             return online
         n_online = self.replay_buffer._sample_batch_size - self.num_expert
         expert = self.expert_buffer.sample(self.num_expert)
+        if self.expert_extra_groups:
+            self.expert_extras = {g: expert["observation"][g] for g in self.expert_extra_groups}
+            for key in ("observation", "next_observation"):
+                expert[key] = expert[key].exclude(*self.expert_extra_groups)
         return {key: torch.cat([online[key][:n_online], expert[key].to(online[key].device)], dim=0) for key in online}
 
 

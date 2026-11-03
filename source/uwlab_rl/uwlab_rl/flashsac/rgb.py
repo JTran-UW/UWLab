@@ -135,11 +135,27 @@ class FlashSACRGB(FlashSACDemo):
         aux_hidden_dim: int = 256,
         aux_weight: float = 1.0,
         aux_dim: int = 0,
+        aux_expert_only: bool = False,
         policy_ema: float = 0.0,
+        actor_learning_rate: float = -1.0,
+        temperature_learning_rate: float = -1.0,
         **kwargs,
     ):
         del state_embed_dim, encoder_type, encoder_num_cameras, encoder_width  # consumed by construct_algorithm
+        assert not aux_expert_only or aux_group, "aux_expert_only needs an aux_group"
+        if aux_expert_only:
+            kwargs["expert_extra_groups"] = (aux_group,)
         super().__init__(*args, **kwargs)
+        assert not aux_expert_only or self.expert_buffer is not None, "aux_expert_only needs an expert buffer"
+        # per-network peak LRs on the shared warmup-cosine shape (negative = learning_rate_peak)
+        peak = self.critic_optimizer.param_groups[0]["initial_lr"]
+        for lr, optimizer, scheduler in (
+            (actor_learning_rate, self.actor_optimizer, self.actor_scheduler),
+            (temperature_learning_rate, self.temperature_optimizer, self.temperature_scheduler),
+        ):
+            if lr >= 0.0:
+                self._rescale_lr(optimizer, scheduler, lr / peak)
+        self._requested_lrs = {"actor": actor_learning_rate, "temperature": temperature_learning_rate}
         self.encoder = encoder.to(self.device)
         self.target_encoder = copy.deepcopy(self.encoder).requires_grad_(False)
         self.image_group, self.state_group = image_group, state_group
@@ -158,7 +174,13 @@ class FlashSACRGB(FlashSACDemo):
         assert not self.use_amp, "FlashSACRGB keeps fp32 (use_amp=False)"
         # auxiliary state prediction: a head on the image embedding regresses the (running-normalized) aux_group obs
         self.aux_group, self.aux_weight, self.image_embed_dim = aux_group, aux_weight, image_embed_dim
+        self.aux_expert_only = aux_expert_only
+        self._aux_loss_sum = 0.0
         self.aux_head = self.aux_optimizer = None
+        if aux_expert_only:
+            expert_dim = self.expert_buffer.observation[aux_group].shape[-1]
+            assert aux_dim in (0, expert_dim), f"aux_dim {aux_dim} != expert buffer's {aux_group} dim {expert_dim}"
+            aux_dim = expert_dim
         if aux_group:
             assert aux_head in ("linear", "mlp"), f"aux_head must be 'linear' or 'mlp', got {aux_head!r}"
             self.aux_head = (
@@ -176,6 +198,15 @@ class FlashSACRGB(FlashSACDemo):
         if policy_ema > 0.0:
             self.ema_actor = copy.deepcopy(self.actor).requires_grad_(False)
             self.ema_encoder = copy.deepcopy(self.encoder).requires_grad_(False)
+
+    @staticmethod
+    def _rescale_lr(optimizer: torch.optim.Optimizer, scheduler: torch.optim.lr_scheduler.LambdaLR, scale: float) -> None:
+        """Multiply an optimizer's base LR by ``scale``; its LambdaLR keeps the same lambda (lr = base_lr * lambda)."""
+        for group in optimizer.param_groups:
+            group["initial_lr"] *= scale
+            group["lr"] *= scale
+        scheduler.base_lrs = [lr * scale for lr in scheduler.base_lrs]
+        scheduler._last_lr = [group["lr"] for group in optimizer.param_groups]
 
     # -- features --------------------------------------------------------------------------------------------------
     def _encode(self, obs: TensorDict, encoder: nn.Module) -> torch.Tensor:
@@ -246,9 +277,16 @@ class FlashSACRGB(FlashSACDemo):
                 sums["entropy"] += entropy.item()
                 num_actor_updates += 1
 
-            aux_target = obs[self.aux_group].float() if self.aux_group else None
+            aux_target, aux_rows = None, slice(0, obs.batch_size[0])
+            if self.aux_expert_only:
+                if self.expert_extras is not None:
+                    # expert rows are the last num_expert rows of the mini-batch (FlashSACDemo._sample_batch)
+                    aux_target = self.expert_extras[self.aux_group].to(self.device).float()
+                    aux_rows = slice(obs.batch_size[0] - aux_target.shape[0], obs.batch_size[0])
+            elif self.aux_group:
+                aux_target = obs[self.aux_group].float()
             sums["critic"] += self._update_critic_rgb(
-                online_all, target_all, next_feat, actions, rewards, terminated, gamma_n, aux_target
+                online_all, target_all, next_feat, actions, rewards, terminated, gamma_n, aux_target, aux_rows
             ).item()
             with torch.no_grad():
                 self._ema_update()
@@ -304,6 +342,7 @@ class FlashSACRGB(FlashSACDemo):
         terminated: torch.Tensor,
         gamma_n: float,
         aux_target: torch.Tensor | None = None,
+        aux_rows: slice | None = None,
     ) -> torch.Tensor:
         """Holiday ``_update_critic`` with the target critic on target-encoder features and the online critic on online
         (gradient-carrying) features; the critic loss (plus ``aux_weight`` x the aux state-prediction loss) also steps
@@ -332,7 +371,8 @@ class FlashSACRGB(FlashSACDemo):
         critic_loss = -(target_probs.unsqueeze(0) * pred_log_probs).sum(dim=-1).mean()
         loss = critic_loss
         if aux_target is not None:
-            image_embed = online_all[: aux_target.shape[0], : self.image_embed_dim]
+            rows = slice(0, aux_target.shape[0]) if aux_rows is None else aux_rows
+            image_embed = online_all[rows, : self.image_embed_dim]
             aux_loss = F.mse_loss(self.aux_head(image_embed), self._aux_normalize(aux_target))
             loss = critic_loss + self.aux_weight * aux_loss
             self._aux_loss_sum = getattr(self, "_aux_loss_sum", 0.0) + aux_loss.item()
@@ -393,6 +433,13 @@ class FlashSACRGB(FlashSACDemo):
             if load_cfg is None or load_cfg.get("optimizer", True):
                 self.aux_optimizer.load_state_dict(loaded_dict["aux_optimizer_state_dict"])
         result = super().load(loaded_dict, load_cfg, strict)
+        if load_cfg is None or load_cfg.get("optimizer", True):
+            # loaded optimizer / scheduler states carry their own base LRs
+            for name, scheduler in (("actor", self.actor_scheduler), ("temperature", self.temperature_scheduler)):
+                lr = self._requested_lrs[name]
+                if lr >= 0.0 and abs(scheduler.base_lrs[0] - lr) > 1e-12:
+                    print(f"[FlashSACRGB] WARNING: loaded {name} optimizer base LR {scheduler.base_lrs[0]:g} overrides "
+                          f"{name}_learning_rate={lr:g} (use reset_optimizers to apply it)")
         if self.ema_actor is not None:
             # resume the saved average, else start it from the loaded weights
             self.ema_actor.load_state_dict(loaded_dict.get("ema_actor_state_dict", self.actor.state_dict()))
@@ -449,10 +496,16 @@ class FlashSACRGB(FlashSACDemo):
             sample_batch_size=alg_cfg.get("mini_batch_size", 1024),
             device=alg_cfg.get("buffer_device") or device,
             obs_storage_dtype=parse_storage_dtypes(obs_dtype),
-            store_groups=sorted({image_group, state_group} | ({alg_cfg["aux_group"]} if alg_cfg.get("aux_group") else set())),
+            # aux_expert_only: aux targets come from the expert buffer only (the online / real robot obs lack them)
+            store_groups=sorted(
+                {image_group, state_group}
+                | ({alg_cfg["aux_group"]} if alg_cfg.get("aux_group") and not alg_cfg.get("aux_expert_only") else set())
+            ),
         )
-        if alg_cfg.get("aux_group"):
+        if alg_cfg.get("aux_group") in obs.keys():
             alg_cfg["aux_dim"] = obs[alg_cfg["aux_group"]].shape[-1]
+        elif alg_cfg.get("aux_group"):
+            assert alg_cfg.get("aux_expert_only"), f"obs lack aux_group {alg_cfg['aux_group']!r} (set aux_expert_only)"
         if alg_cfg.get("learning_rate_decay_steps") is None:
             alg_cfg["learning_rate_decay_steps"] = (
                 int(cfg["max_iterations"]) * alg_cfg.get("num_learning_epochs", 1) * alg_cfg.get("num_mini_batches", 1)
@@ -503,6 +556,13 @@ class FlashSACRGBAlgorithmCfg(FlashSACDemoAlgorithmCfg):
     aux_hidden_dim: int = 256
     aux_weight: float = 1.0
     """Weight of the aux MSE (on running-normalized targets) added to the critic loss; it also trains the encoder."""
+    aux_expert_only: bool = False
+    """Train the aux loss only on the expert rows of each mini-batch; ``aux_group`` is then read from the expert buffer
+    and not stored in the online replay buffer (for real-robot data, which has no privileged state)."""
+    actor_learning_rate: float = -1.0
+    """Actor peak LR on the shared warmup-cosine shape (negative = ``learning_rate_peak``)."""
+    temperature_learning_rate: float = -1.0
+    """Temperature peak LR on the shared warmup-cosine shape (negative = ``learning_rate_peak``)."""
     policy_ema: float = 0.0
     """Rate of an EMA copy of the policy (actor + encoder, incl. BatchNorm stats) updated after every gradient update and
     saved as ``ema_actor_state_dict`` / ``ema_encoder_state_dict`` (0 = off). A frozen snapshot of the live policy can
