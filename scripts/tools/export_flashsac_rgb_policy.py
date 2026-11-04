@@ -35,7 +35,6 @@ import shutil
 import gymnasium as gym
 import numpy as np
 import torch
-from torch import nn
 
 from isaaclab_flashsac.wrapper import FlashSACVecEnvWrapper
 from rsl_rl_flashsac.runners import OffPolicyRunner
@@ -43,23 +42,8 @@ from rsl_rl_flashsac.runners import OffPolicyRunner
 import isaaclab_tasks  # noqa: F401
 import uwlab_tasks  # noqa: F401
 from uwlab_rl.flashsac import make_flashsac_env
+from uwlab_rl.flashsac.export import ExportedPolicy, _plain
 from uwlab_tasks.utils.hydra import hydra_task_config
-
-
-class ExportedPolicy(nn.Module):
-    """(image uint8 [B, C, H, W], state float [B, S]) -> deterministic action in env units: tanh(mean) * scale + bias."""
-
-    def __init__(self, encoder: nn.Module, actor: nn.Module):
-        super().__init__()
-        self.encoder, self.actor = encoder, actor
-
-    def forward(self, image: torch.Tensor, state: torch.Tensor) -> torch.Tensor:
-        mean, _ = self.actor.get_mean_and_std(self.encoder(image.float(), state.float()), training=False)
-        return torch.tanh(mean) * self.actor.action_scale + self.actor.action_bias
-
-
-def _plain(m: nn.Module) -> nn.Module:
-    return getattr(m, "_orig_mod", m)
 
 
 def _jsonable(v):

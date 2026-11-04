@@ -1,0 +1,15 @@
+# 1-env finetune recipe (ManiSkill PushT sweep: base + batch 512 / UTD 1), on top of the pretraining agent.yaml.
+# UTD and the LR horizon are learner.py flags (--utd, --total_updates); set the expert buffer path with --set.
+algorithm.mini_batch_size: 512
+algorithm.expert_ratio: 0.75
+algorithm.expert_buffer_device: cpu
+algorithm.buffer_min_length: 100
+algorithm.replay_buffer_size: 200000
+algorithm.learning_rate_init: 3.0e-5
+algorithm.learning_rate_peak: 3.0e-5
+algorithm.learning_rate_end: 1.5e-5
+algorithm.learning_rate_warmup_steps: 0
+algorithm.actor_learning_rate: 5.0e-6
+algorithm.temperature_learning_rate: 3.0e-5
+algorithm.policy_ema: 0.0
+algorithm.aux_group: ""
