@@ -245,6 +245,30 @@ class BaseEventCfg:
     # mode: reset
     reset_everything = EventTerm(func=task_mdp.reset_scene_to_default, mode="reset", params={})
 
+    # Declared last in the base events; negative = disabled (float sentinel: update_class_from_dict rejects a float
+    # override of None). Override scalars from the CLI to turn any task into a dynamics-gap benchmark, e.g.
+    #   env.events.dynamics_gap.params.osc_kp_xyz_scale=1.5
+    dynamics_gap = EventTerm(
+        func=task_mdp.apply_dynamics_gap,
+        mode="reset",
+        params={
+            "peg_mass": -1.0,
+            "socket_mass": -1.0,
+            "table_mass_scale": -1.0,
+            "robot_mass_scale": -1.0,
+            "peg_friction": -1.0,
+            "socket_friction": -1.0,
+            "table_friction": -1.0,
+            "robot_friction": -1.0,
+            "gripper_stiffness_scale": -1.0,
+            "gripper_damping_scale": -1.0,
+            "osc_kp_xyz_scale": -1.0,
+            "osc_kp_rpy_scale": -1.0,
+            "osc_damping_ratio_xyz_scale": -1.0,
+            "osc_damping_ratio_rpy_scale": -1.0,
+        },
+    )
+
 
 @configclass
 class TrainEventCfg(BaseEventCfg):

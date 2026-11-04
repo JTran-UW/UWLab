@@ -2812,3 +2812,296 @@ def set_newton_equality_solref(
             values = wp.to_torch(array)
             values[..., 0] = timeconst
             values[..., 1] = dampratio
+
+
+class apply_dynamics_gap(ManagerTermBase):
+    """Pin selected dynamics parameters to fixed values, overriding the training DR.
+
+    Every knob defaults to ``-1.0``; any negative value (or ``None``) means "leave the training
+    distribution untouched", so with no overrides this term is a no-op and the task is unchanged.
+    (A float sentinel rather than ``None`` because ``update_class_from_dict`` rejects a float
+    override of a ``None`` default; pass decimals from the CLI -- ints are rejected too.)
+    Declare it AFTER the DR terms in the events cfg: it runs last within the reset mode and
+    re-pins the value each reset, so it wins regardless of what the DR terms sampled. All knobs
+    are plain scalars in ``params`` and therefore hydra-overridable, e.g.::
+
+        env.events.dynamics_gap.params.peg_mass=0.5
+        env.events.dynamics_gap.params.peg_friction=0.3
+
+    Knobs:
+        peg_mass / socket_mass / table_mass_scale / robot_mass_scale: absolute kg for the two
+            objects, scale-of-default for table and robot.
+        peg_friction / socket_friction / table_friction / robot_friction: static AND dynamic
+            friction pinned to the same value (restitution 0).
+        gripper_stiffness_scale / gripper_damping_scale: scale-of-default on ``finger_joint``.
+        osc_kp_{xyz,rpy}_scale / osc_damping_ratio_{xyz,rpy}_scale: scale the RelCartesianOSCAction default gains.
+
+    Friction pins use this module's ``randomize_rigid_body_material`` (collider-direct on Newton; on Newton the single
+    mu is the pinned value).
+    """
+
+    KNOBS = (
+        "peg_mass", "socket_mass", "table_mass_scale", "robot_mass_scale",
+        "peg_friction", "socket_friction", "table_friction", "robot_friction",
+        "gripper_stiffness_scale", "gripper_damping_scale",
+        "osc_kp_xyz_scale", "osc_kp_rpy_scale", "osc_damping_ratio_xyz_scale", "osc_damping_ratio_rpy_scale",
+    )
+
+    def __init__(self, cfg: EventTermCfg, env: ManagerBasedEnv):
+        super().__init__(cfg, env)
+        self._env = env
+        self._built_knobs = None
+        self._build({k: cfg.params.get(k) for k in self.KNOBS})
+
+    @staticmethod
+    def _sanitize(knobs: dict) -> dict:
+        return {k: (None if v is None or (isinstance(v, (int, float)) and v < 0) else float(v)) for k, v in knobs.items()}
+
+    def _build(self, knobs: dict):
+        """(Re)build the pin sub-terms for the given knob values. Called from __init__ and again from
+        __call__ whenever the values passed differ from the ones built — so in-process mutation of
+        ``cfg.params`` (e.g. an eval sweep looping over levels in one process) takes effect."""
+        from isaaclab.envs.mdp.events import randomize_actuator_gains, randomize_rigid_body_mass
+        # friction pins go through this module's randomize_rigid_body_material (collider-direct on Newton)
+
+        env = self._env
+        p = self._sanitize(knobs)
+        self._built_knobs = p
+        self._readback_logged = False
+        self._sub_terms: list[tuple[ManagerTermBase, dict]] = []
+        def add(term_cls, params: dict):
+            sub_cfg = EventTermCfg(func=term_cls, mode=self.cfg.mode, params=params)
+            self._sub_terms.append((term_cls(sub_cfg, env), params))
+
+        mass_specs = [
+            ("peg_mass", "insertive_object", "abs"),
+            ("socket_mass", "receptive_object", "abs"),
+            ("table_mass_scale", "table", "scale"),
+            ("robot_mass_scale", "robot", "scale"),
+        ]
+        for knob, asset, operation in mass_specs:
+            value = p.get(knob)
+            if value is not None:
+                add(
+                    randomize_rigid_body_mass,
+                    {
+                        "asset_cfg": SceneEntityCfg(asset),
+                        "mass_distribution_params": (value, value),
+                        "operation": operation,
+                        "distribution": "uniform",
+                        "recompute_inertia": True,
+                    },
+                )
+
+        friction_specs = [
+            ("peg_friction", "insertive_object"),
+            ("socket_friction", "receptive_object"),
+            ("table_friction", "table"),
+            ("robot_friction", "robot"),
+        ]
+        for knob, asset in friction_specs:
+            value = p.get(knob)
+            if value is not None:
+                add(
+                    randomize_rigid_body_material,
+                    {
+                        "asset_cfg": SceneEntityCfg(asset),
+                        "static_friction_range": (value, value),
+                        "dynamic_friction_range": (value, value),
+                        "restitution_range": (0.0, 0.0),
+                        "num_buckets": 1,
+                        "make_consistent": True,
+                    },
+                )
+
+        self._osc_knobs = {k: p[k] for k in (
+            "osc_kp_xyz_scale", "osc_kp_rpy_scale", "osc_damping_ratio_xyz_scale", "osc_damping_ratio_rpy_scale",
+        ) if p.get(k) is not None}
+        self._osc_applied = False
+
+        stiffness = p.get("gripper_stiffness_scale")
+        damping = p.get("gripper_damping_scale")
+        if stiffness is not None or damping is not None:
+            add(
+                randomize_actuator_gains,
+                {
+                    "asset_cfg": SceneEntityCfg("robot", joint_names=["finger_joint"]),
+                    "stiffness_distribution_params": (stiffness, stiffness) if stiffness is not None else None,
+                    "damping_distribution_params": (damping, damping) if damping is not None else None,
+                    "operation": "scale",
+                    "distribution": "uniform",
+                },
+            )
+
+    def _apply_osc_gains(self, env: ManagerBasedEnv, env_ids, action_name: str):
+        """Pin the RelCartesianOSCAction task-space gains by scaling the action term's DEFAULTS.
+
+        Any ``randomize_rel_cartesian_osc_gains*`` DR term re-reads the defaults each reset (and may
+        run AFTER this term), so scaling the defaults makes the knob multiplicative with the task's
+        own OSC randomization and immune to event ordering. For tasks with no OSC randomizer the
+        per-env gains are also written directly here. Curricula that interpolate to explicit
+        ``terminal_kp`` values are anchored, not scaled, by this knob. Applied lazily: the action
+        manager does not exist yet when the event manager is constructed.
+        """
+        knobs = self._osc_knobs
+        term = env.action_manager._terms.get(action_name) if hasattr(env, "action_manager") else None
+        if term is None or not hasattr(term, "_kp_default"):
+            if knobs:
+                raise ValueError(f"OSC gain knobs set but action term '{action_name}' has no OSC gains.")
+            return
+        if not hasattr(term, "_dyn_gap_orig_kp_default"):
+            term._dyn_gap_orig_kp_default = term._kp_default.clone()
+            term._dyn_gap_orig_dr_default = term._damping_ratio_default.clone()
+        if not self._osc_applied:
+            kp = term._dyn_gap_orig_kp_default.clone()
+            dr = term._dyn_gap_orig_dr_default.clone()
+            kp[:3] *= knobs.get("osc_kp_xyz_scale", 1.0)
+            kp[3:] *= knobs.get("osc_kp_rpy_scale", 1.0)
+            dr[:3] *= knobs.get("osc_damping_ratio_xyz_scale", 1.0)
+            dr[3:] *= knobs.get("osc_damping_ratio_rpy_scale", 1.0)
+            term._kp_default[:] = kp
+            term._damping_ratio_default[:] = dr
+            self._osc_applied = True
+            if knobs:
+                print(f"[dynamics_gap] OSC defaults scaled: kp={kp.tolist()} damping_ratio={dr.tolist()}")
+        if knobs:
+            ids = env_ids if env_ids is not None else torch.arange(env.num_envs, device=term._kp.device)
+            term._kp[ids] = term._kp_default
+            term._kd[ids] = 2.0 * torch.sqrt(term._kp[ids]) * term._damping_ratio_default
+
+    def __call__(
+        self,
+        env: ManagerBasedEnv,
+        env_ids: torch.Tensor | None,
+        peg_mass: float | None = None,
+        socket_mass: float | None = None,
+        table_mass_scale: float | None = None,
+        robot_mass_scale: float | None = None,
+        peg_friction: float | None = None,
+        socket_friction: float | None = None,
+        table_friction: float | None = None,
+        robot_friction: float | None = None,
+        gripper_stiffness_scale: float | None = None,
+        gripper_damping_scale: float | None = None,
+        osc_kp_xyz_scale: float | None = None,
+        osc_kp_rpy_scale: float | None = None,
+        osc_damping_ratio_xyz_scale: float | None = None,
+        osc_damping_ratio_rpy_scale: float | None = None,
+        osc_action_name: str = "arm",
+    ):
+        knobs = self._sanitize({
+            "peg_mass": peg_mass, "socket_mass": socket_mass, "table_mass_scale": table_mass_scale,
+            "robot_mass_scale": robot_mass_scale, "peg_friction": peg_friction, "socket_friction": socket_friction,
+            "table_friction": table_friction, "robot_friction": robot_friction,
+            "gripper_stiffness_scale": gripper_stiffness_scale, "gripper_damping_scale": gripper_damping_scale,
+            "osc_kp_xyz_scale": osc_kp_xyz_scale, "osc_kp_rpy_scale": osc_kp_rpy_scale,
+            "osc_damping_ratio_xyz_scale": osc_damping_ratio_xyz_scale,
+            "osc_damping_ratio_rpy_scale": osc_damping_ratio_rpy_scale,
+        })
+        if knobs != self._built_knobs:
+            print(f"[dynamics_gap] params changed in-process -> rebuilding pins: { {k: v for k, v in knobs.items() if v is not None} }")
+            self._build(knobs)
+        self._apply_osc_gains(env, env_ids, osc_action_name)
+        for term, params in self._sub_terms:
+            term(env, env_ids, **params)
+        if self._sub_terms and not getattr(self, "_readback_logged", False):
+            self._readback_logged = True
+            for term, params in self._sub_terms:
+                asset = env.scene[params["asset_cfg"].name]
+                if "mass_distribution_params" in params:
+                    m = asset.data.body_mass.torch
+                    if params["operation"] == "abs":
+                        m = m.sum(dim=-1)  # rigid objects: one body
+                    print(f"[dynamics_gap] readback {params['asset_cfg'].name} mass: min {float(m.min()):.4f} "
+                          f"max {float(m.max()):.4f} kg")
+                elif "static_friction_range" in params:
+                    if getattr(term, "_shape_ids", None) is not None:  # Newton: read the model at the colliders
+                        import warp as wp
+
+                        mu = wp.to_torch(term._manager.get_model().shape_material_mu)[term._shape_ids]
+                        print(f"[dynamics_gap] readback {params['asset_cfg'].name} collider mu: min {float(mu.min()):.3f}"
+                              f" max {float(mu.max()):.3f} ({term._shape_ids.numel()} collider shapes)")
+                    else:
+                        mat = asset.root_view.get_material_properties()
+                        print(f"[dynamics_gap] readback {params['asset_cfg'].name} static friction: min {mat[..., 0].min():.3f}"
+                              f" max {mat[..., 0].max():.3f}; dynamic: min {mat[..., 1].min():.3f} max {mat[..., 1].max():.3f}")
+                else:
+                    ids = asset.find_joints(["finger_joint"])[0]
+                    kp, kd = asset.data.joint_stiffness.torch[:, ids], asset.data.joint_damping.torch[:, ids]
+                    print(f"[dynamics_gap] readback finger_joint stiffness: min {float(kp.min()):.4g} max {float(kp.max()):.4g}"
+                          f"; damping: min {float(kd.min()):.4g} max {float(kd.max()):.4g}")
+
+
+class randomize_rigid_body_material(ManagerTermBase):
+    """Isaac Lab's material randomization; on Newton, writes straight into the model at the asset's colliding shapes.
+
+    With visual shapes in the Newton model (viewer, video or cameras), the asset view's shape binding is not contiguous
+    and the upstream Newton path silently drops every write, leaving USD friction on the colliders.
+    """
+
+    def __init__(self, cfg: EventTermCfg, env: ManagerBasedEnv):
+        super().__init__(cfg, env)
+        from isaaclab.envs.mdp import events as isaaclab_events
+
+        # UWLAB_NEWTON_MATERIAL_UPSTREAM=1: Isaac Lab's own Newton path (reproduces pre-fix, camera-misindexed runs)
+        if "newton" not in env.sim.physics_manager.__name__.lower() or os.environ.get("UWLAB_NEWTON_MATERIAL_UPSTREAM"):
+            self._delegate = isaaclab_events.randomize_rigid_body_material(cfg, env)
+            return
+        self._delegate = None
+        import re
+
+        from isaaclab_newton.physics.newton_manager import NewtonManager
+        from newton import ModelFlags, ShapeFlags
+
+        asset_cfg: SceneEntityCfg = cfg.params["asset_cfg"]
+        asset = env.scene[asset_cfg.name]
+        self._manager, self._notify = NewtonManager, ModelFlags.SHAPE_PROPERTIES
+        model = NewtonManager.get_model()
+        root = asset.cfg.prim_path.replace("{ENV_REGEX_NS}", "/World/envs/env_[^/]+")
+        pattern = re.compile(root + r"(/|$)")
+        bodies = asset_cfg.body_names
+        bodies = [bodies] if isinstance(bodies, str) else bodies
+        flags, world = model.shape_flags.numpy(), model.shape_world.numpy()
+        per_env: dict[int, list[int]] = {}
+        for i, label in enumerate(model.shape_label):
+            if not (int(flags[i]) & int(ShapeFlags.COLLIDE_SHAPES)) or not pattern.match(label):
+                continue
+            if bodies and not any(re.search(f"/{b}/", label) for b in bodies):
+                continue
+            per_env.setdefault(int(world[i]), []).append(i)
+        counts = {len(v) for v in per_env.values()}
+        if len(per_env) != env.num_envs or len(counts) != 1:
+            sample = [s for s in model.shape_label if asset_cfg.name.split("_")[0].lower() in s.lower()][:3]
+            raise RuntimeError(
+                f"randomize_rigid_body_material: uneven collider shapes for '{asset_cfg.name}': {counts}"
+                f" (pattern {pattern.pattern}, {model.shape_count} shapes, e.g. {sample})"
+            )
+        self._shape_ids = torch.tensor([per_env[e] for e in range(env.num_envs)], dtype=torch.long, device=env.device)
+
+    def __call__(
+        self,
+        env: ManagerBasedEnv,
+        env_ids: torch.Tensor | None,
+        static_friction_range: tuple[float, float],
+        dynamic_friction_range: tuple[float, float],
+        restitution_range: tuple[float, float],
+        num_buckets: int,
+        asset_cfg: SceneEntityCfg,
+        make_consistent: bool = False,
+    ):
+        if self._delegate is not None:
+            return self._delegate(
+                env, env_ids, static_friction_range, dynamic_friction_range, restitution_range, num_buckets,
+                asset_cfg, make_consistent,
+            )
+        import warp as wp
+
+        if env_ids is None:
+            env_ids = torch.arange(env.num_envs, device=env.device)
+        ids = self._shape_ids[env_ids.to(env.device)]
+        model = self._manager.get_model()
+        mu = wp.to_torch(model.shape_material_mu)
+        restitution = wp.to_torch(model.shape_material_restitution)
+        mu[ids] = math_utils.sample_uniform(*static_friction_range, ids.shape, device=env.device)
+        restitution[ids] = math_utils.sample_uniform(*restitution_range, ids.shape, device=env.device)
+        self._manager.add_model_change(self._notify)
