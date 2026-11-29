@@ -1,0 +1,55 @@
+# ur5e sim2sim, Base FastSAC recipe with NARROW resets: run #5 final (model_19999, live) finetuned for 1000 episodes under
+# OSC stiffness x2.5, every training episode reset to ONE ObjectAnywhereEEAnywhere state (index 158, ~70% start
+# success under the gap); oracle labels. Same as ur5e_sim2sim_kp2.5_base.yaml except: pinned reset, and the target
+# entropy is the pretraining one (temp_target_sigma 0.15 from agent.yaml -> -3.35 nats in tanh space).
+root: runs/ur5e_sim2sim_kp2.5_narrow
+
+runtimes:
+  sif: [bash, run_sif31.sh]
+
+learner:
+  runtime: sif
+  gpu: 0
+  env_vars: {FLASHSAC_NO_PIN: "1"}   # 1M-transition image buffer (~25 GB) in unpinned host RAM
+  agent_yaml: checkpoints/run5_sparse_m19999/params/agent.yaml
+  init_checkpoint: checkpoints/run5_sparse_m19999/model_19999.pt
+  recipe: scripts/real_world_rl/recipe_1env.yaml
+  set:
+    - algorithm.expert_buffer_path=experts/omnireset_newton_symppo_ft2500_flashsac_rgbcolor_wristside_sysid_aux_real2sim_v4_armjoints_visrandperstep_sparse.pt
+    - algorithm.mini_batch_size=3072
+    - algorithm.actor_update_period=4
+    - algorithm.replay_buffer_size=1000000
+    - algorithm.buffer_device=cpu
+    - algorithm.buffer_min_length=160
+    - algorithm.learning_rate_end=3.0e-5
+  total_updates: 10000       # 1000 episodes x 10 updates (LRs are constant)
+  utd: 0.0625
+  save_every: 25
+  logger: tensorboard
+
+actor:
+  runtime: sif
+  gpu: 1
+  max_episodes: 1000
+  max_lag: 1
+  seed: 0
+  env:
+    type: sim
+    task: OmniReset-Ur5eRobotiq2f85-RelCartesianOSC-Vision-FlashSAC-WristSide-Sysid-Aux-RGB-Real2SimV4-ArmJoints-VisRand4s-v0
+    seed: 0
+    overrides:
+      - presets=newton_mjwarp,newton_renderer
+      - env.sim.physics.solver_cfg.njmax=400
+      - env.scene.insertive_object=peg
+      - env.scene.receptive_object=peghole
+      - env.rewards.ee_asset_distance=null
+      - env.rewards.dense_success_reward=null
+      - env.events.dynamics_gap.params.osc_kp_xyz_scale=2.5
+      - env.events.dynamics_gap.params.osc_kp_rpy_scale=2.5
+      - env.events.reset_from_reset_states.params.reset_types=[ObjectAnywhereEEAnywhere]
+      - env.events.reset_from_reset_states.params.probs=[1.0]
+      - env.events.reset_from_reset_states.params.state_indices=[158]
+
+labeler:
+  runtime: sif
+  type: oracle

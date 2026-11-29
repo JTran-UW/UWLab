@@ -15,7 +15,7 @@ for f in /usr/lib/x86_64-linux-gnu/libnvidia-ngx.so.1 /usr/lib/x86_64-linux-gnu/
 done
 CVD=""; [ -n "${CUDA_VISIBLE_DEVICES:-}" ] && CVD="--env CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES"
 for v in $(compgen -e | grep -E "^(UWLAB|FLASHSAC)_"); do CVD="$CVD --env $v=${!v}"; done
-apptainer exec --nv --containall $CVD --overlay "$R/overlay" $NGX \
+exec apptainer exec --nv --containall $CVD --overlay "$R/overlay" $NGX \
     --bind "$E":$W:rw --bind "$E":"$E":rw --bind "$R/cache":/tmp/isaaclab_cache:rw --bind /dev/shm:/hostshm \
     --home "$R/home":/root --pwd $W \
     --env TMPDIR=/tmp/isaaclab_cache --env UWLAB_PATH=$W --env OMNI_KIT_ACCEPT_EULA=YES --env PYTHONPATH="$PYPATH" \

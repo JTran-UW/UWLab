@@ -9,6 +9,8 @@
                                          action float32 (T, A) in [-1, 1] (replay-buffer action), end_reason, policy_version
 <root>/labels/ep_000123.npz     labeler: reward float32 (T,), success uint8 (T,)
 <root>/policies/policy_000124.pt learner: TorchScript StochasticPolicy trained on episodes < 124; latest.json points to it
+<root>/STOP.json                actor:   {"episodes": N} when the operator quits: learner / labeler finish episodes < N, exit
+<root>/discarded.jsonl          actor:   one line per episode the operator threw away (never written to episodes/)
 Every file is written to a temporary name and renamed, so readers never see partial files.
 """
 
@@ -113,3 +115,25 @@ def latest_policy(root: str):
     with open(p) as f:
         meta = json.load(f)
     return int(meta["version"]), os.path.join(root, "policies", meta["path"])
+
+
+def stop_path(root: str) -> str:
+    return os.path.join(root, "STOP.json")
+
+
+def write_stop(root: str, n_episodes: int) -> None:
+    meta = json.dumps({"episodes": int(n_episodes)}).encode()
+    _atomic(stop_path(root), lambda f: f.write(meta))
+
+
+def read_stop(root: str):
+    """Episode count the actor stopped at, or None while it is running."""
+    if not os.path.exists(stop_path(root)):
+        return None
+    with open(stop_path(root)) as f:
+        return int(json.load(f)["episodes"])
+
+
+def log_discard(root: str, record: dict) -> None:
+    with open(os.path.join(root, "discarded.jsonl"), "a") as f:
+        f.write(json.dumps(record) + "\n")

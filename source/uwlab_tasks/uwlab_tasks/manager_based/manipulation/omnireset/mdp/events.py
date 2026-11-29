@@ -1099,8 +1099,15 @@ class MultiResetManager(ManagerTermBase):
         max_states = cfg.params.get("max_states")
         max_joint_vel = cfg.params.get("max_joint_vel")
         subset_gen = torch.Generator().manual_seed(int(cfg.params.get("max_states_seed", 0)))
+        # state_indices: restrict a single reset type to these dataset indices; pin_per_env: env e always resets to
+        # state_indices[e % N] (one env = one fixed reset; many envs = per-state eval)
+        pinned = cfg.params.get("state_indices")
+        self.pin_per_env = bool(cfg.params.get("pin_per_env", False))
+        assert pinned is None or len(dataset_files) == 1, "state_indices needs exactly one reset type"
+        assert not self.pin_per_env or pinned is not None, "pin_per_env needs state_indices"
         self.datasets = []
         num_states = []
+        source_indices = []
         for i, dataset_file in enumerate(dataset_files):
             local_file_path = utils.safe_retrieve_file_path(dataset_file)
 
@@ -1118,7 +1125,11 @@ class MultiResetManager(ManagerTermBase):
             cap = max_states[i] if isinstance(max_states, (list, tuple)) else max_states
             if cap is not None and int(cap) < len(candidates):
                 candidates = candidates[torch.randperm(len(candidates), generator=subset_gen)[: int(cap)].sort().values]
+            if pinned is not None:
+                candidates = torch.as_tensor([int(k) for k in pinned], dtype=torch.long)
+                assert int(candidates.min()) >= 0 and int(candidates.max()) < n_all, (pinned, n_all)
             init_indices = candidates.to(env.device)
+            source_indices.append(init_indices)
             num_states.append(len(init_indices))
             print(f"[MultiResetManager] {reset_types[i]}: {num_states[-1]} of {n_all} states"
                   + (f" (|joint vel| <= {max_joint_vel})" if max_joint_vel is not None and float(max_joint_vel) > 0 else ""), flush=True)
@@ -1128,6 +1139,7 @@ class MultiResetManager(ManagerTermBase):
         self.probs = torch.tensor(probabilities, device=env.device) / sum(probabilities)
         self.num_states = torch.tensor(num_states, device=env.device)
         self.num_tasks = len(self.datasets)
+        self.state_source_index = torch.cat(source_indices)  # global state id -> index in its reset-type dataset
 
         # Initialize success monitor
         if cfg.params.get("success") is not None:
@@ -1375,6 +1387,8 @@ class MultiResetManager(ManagerTermBase):
         max_joint_vel: float | None = None,
         expert_env_every: int = 0,
         visited: dict | None = None,
+        state_indices: list[int] | None = None,
+        pin_per_env: bool = False,
     ) -> None:
         if env_ids is None:
             env_ids = torch.arange(self.num_envs, device=self._env.device)
@@ -1442,6 +1456,8 @@ class MultiResetManager(ManagerTermBase):
                 state_indices = torch.randint(
                     0, self.num_states[dataset_idx], (len(current_env_ids),), device=self._env.device
                 )
+                if self.pin_per_env:
+                    state_indices = current_env_ids.long() % self.num_states[dataset_idx]
                 if global_ids is not None:
                     g = global_ids[mask]
                     picked = g >= 0

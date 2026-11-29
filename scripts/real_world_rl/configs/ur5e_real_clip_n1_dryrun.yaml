@@ -1,0 +1,59 @@
+# DRY RUN of ur5e_real_clip_n1.yaml (no arm commands, 3 episodes). Real-world RL on the UR5e: clip 4x1k model_19999 (live actor) finetuned on the real robot with the base FastSAC recipe
+# + 1-step returns (Hyak sim2sim: 0.94-0.98 training success on a narrow reset vs ~0.55 with n=3), human success labels
+# (space bar toggles "success" for all following steps) + the sim's action / joint-velocity penalties, lockstep.
+# Recipe on top of recipe_1env.yaml: 10 updates x batch 3072 per 160-step episode (utd 0.0625), actor every 4 critic
+# updates, 1M CPU replay, expert share 0.75 from the clip n=1 expert buffer, constant LRs 3e-5 / 5e-6 / 3e-5,
+# pretraining target entropy, aux off. The checkpoint's params are a 4-GPU rank's (batch 256, replay 327680, sharded
+# expert buffer, device cuda:3): all overridden here. Launch from a desktop terminal on ur5e (OpenCV window):
+#   ~/miniforge3/envs/robodiff/bin/python scripts/real_world_rl/train.py --config scripts/real_world_rl/configs/ur5e_real_clip_n1_dryrun.yaml
+root: runs/ur5e_real_clip_n1_dryrun
+
+runtimes:
+  sif: [bash, run_sif31.sh]
+  robodiff: [/home/joshuat26/miniforge3/envs/robodiff/bin/python, -u]
+
+learner:
+  runtime: sif
+  gpu: 0
+  env_vars: {FLASHSAC_NO_PIN: "1"}
+  agent_yaml: checkpoints/clip4x1k_m19999/params/agent.yaml
+  init_checkpoint: checkpoints/clip4x1k_m19999/model_19999.pt
+  recipe: scripts/real_world_rl/recipe_1env.yaml
+  set:
+    - algorithm.expert_buffer_path=experts/omnireset_newton_symppo_ft2500_oscclipft300_flashsac_rgbcolor_wristside_sysid_aux_real2sim_v4_armjoints_visrandperstep_sparse_clip5cm03rad_frictionfix_nstep1.pt
+    - algorithm.expert_buffer_shard=false
+    - algorithm.n_steps=1
+    - algorithm.mini_batch_size=3072
+    - algorithm.actor_update_period=4
+    - algorithm.replay_buffer_size=1000000
+    - algorithm.buffer_device=cpu
+    - algorithm.buffer_min_length=160
+    - algorithm.learning_rate_end=3.0e-5
+  total_updates: 2000        # 200 episodes x 10 updates (LRs are constant)
+  utd: 0.0625
+  save_every: 10
+  logger: tensorboard
+  extra_args: [--device, "cuda:0"]
+
+actor:
+  runtime: robodiff
+  max_episodes: 3
+  max_lag: 0
+  seed: 0
+  env:
+    type: real
+    policy_spec: ~/research/policy_exports/real2sim_v4_armjoints_visrand4s_sparse_oscclip5cm03rad_frictionfix_4x1k_percam_w0.55_aux_lrcos3e-6_m19999_live/spec.json
+    output_dir: runs/ur5e_real_clip_n1_dryrun/real_env
+    robot_ip: 192.168.1.10
+    osc_error_clip: [0.05, 0.3]
+    max_steps: 160
+    reset_pose: [0.294088, -1.391726, 1.741839, -2.001544, -1.58982, 0.356571]   # eval script init joints (deg 16.85 -79.74 99.80 -114.68 -91.09 20.43)
+    max_joint_vel: 2.0
+    reset_tol: 0.05        # rad (~2.9 deg): the joint-target OSC leaves ~1-3 deg steady-state error on the wrist
+    wrist_window: "7.1875,304.3,246.3"   # refit 11-06 after the wrist mount moved (default 7.1875,322.3,230.8): dx -18, dy +15.5 px
+    dry_run: true             # never commands the arm (the controller still holds its pose)
+
+labeler:
+  runtime: robodiff
+  type: operator
+  penalties: true

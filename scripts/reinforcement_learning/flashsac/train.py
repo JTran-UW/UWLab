@@ -47,11 +47,21 @@ parser.add_argument(
     help="Diagnostic: collect rollouts and log metrics without any update (weights and BatchNorm stats stay fixed).",
 )
 parser.add_argument(
+    "--no_random_warmup", action="store_true", default=False,
+    help="Act with the policy from the first step (finetuning) instead of uniform actions until the buffer can sample.",
+)
+parser.add_argument(
+    "--save_replay", action="store_true", default=False,
+    help="Save the online replay buffer next to every checkpoint (replay_latest.pt) and restore it on --resume_path.",
+)
+parser.add_argument(
     "--buffer_device", type=str, default=None, help="Replay buffer storage device, e.g. cpu (default: training device)."
 )
 parser.add_argument(
     "--log_dir_name", type=str, default=None, help="Fixed run dir under the experiment (instead of a timestamp)."
 )
+parser.add_argument("--num_eval_envs", type=int, default=0,
+                    help="The last K of --num_envs envs run the current policy's mean action (never stored); prints [eval] success.")
 AppLauncher.add_app_launcher_args(parser)
 # Isaac Lab 3.0 reads ``enable_cameras`` from the launcher args but no longer registers the flag
 if not any("--enable_cameras" in a.option_strings for a in parser._actions):
@@ -69,6 +79,7 @@ simulation_app = app_launcher.app
 """Rest everything follows."""
 
 import gymnasium as gym
+import json
 import os
 import torch
 from datetime import datetime
@@ -92,6 +103,40 @@ torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
 torch.backends.cudnn.benchmark = True
 torch.set_float32_matmul_precision("high")
+
+
+def _install_eval_tracker(env, k: int) -> None:
+    """Per-env success (aligned on a non-terminating step, as eval_success.py) printed when episodes end: [eval] for the
+    last k (deterministic) envs, [train_success] for the training envs."""
+    base = env.unwrapped
+    cmd = base.command_manager.get_term("task_command")
+    n_train = base.num_envs - k
+    succ = torch.zeros(base.num_envs, dtype=torch.bool, device=base.device)
+    state = {"train_eps": 0, "eval_buf": []}
+    orig_step = env.step
+
+    def step(actions):
+        obs, rew, dones, extras = orig_step(actions)
+        term = dones.bool().to(base.device)
+        succ.logical_or_(cmd.orientation_aligned & cmd.position_aligned & ~term)
+        if term.any():
+            tr, ev = term.clone(), term.clone()
+            tr[n_train:] = False
+            ev[:n_train] = False
+            if tr.any():
+                state["train_eps"] += int(tr.sum())
+                print(f"[train_success] train_episode={state['train_eps']} success={float(succ[tr].float().mean()):.4f}", flush=True)
+            if ev.any():
+                state["eval_buf"].append(succ[ev].float())
+                done_eval = torch.cat(state["eval_buf"])
+                if done_eval.numel() >= k:
+                    print(f"[eval] train_episode={state['train_eps']} det_success={float(done_eval.mean()):.4f} "
+                          f"n={done_eval.numel()}", flush=True)
+                    state["eval_buf"] = []
+            succ[term] = False
+        return obs, rew, dones, extras
+
+    env.step = step
 
 
 @hydra_task_config(args_cli.task, args_cli.agent)
@@ -152,13 +197,32 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: FlashSACRunnerCfg):
     print(f"[INFO] Logging experiment in directory: {log_dir}")
     env_cfg.log_dir = log_dir
 
+    if os.environ.get("UWLAB_NOMINAL_VISUALS", "0") == "1":
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "real_world_rl", "vlm"))
+        from nominal_visuals import nominal_visuals
+
+        for line in nominal_visuals(env_cfg):
+            print(f"[INFO] nominal visuals: {line}")
+        if os.environ.get("UWLAB_VISUAL_GAP"):
+            from nominal_visuals import apply_visual_gap
+
+            for line in apply_visual_gap(env_cfg, os.environ["UWLAB_VISUAL_GAP"]):
+                print(f"[INFO] visual gap: {line}")
+
     env = gym.make(args_cli.task, cfg=env_cfg)
     env = make_flashsac_env(
         env, FlashSACVecEnvWrapper, agent_cfg.clip_actions, agent_cfg.action_bound, agent_cfg.action_bound_scale
     )
 
+    if args_cli.num_eval_envs > 0:
+        agent_cfg.algorithm.num_eval_envs = args_cli.num_eval_envs
+        _install_eval_tracker(env, args_cli.num_eval_envs)
     runner = OffPolicyRunner(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
     runner.add_git_repo_to_log(__file__)
+    if args_cli.no_random_warmup:
+        runner.cfg["random_warmup"] = False
+    if args_cli.save_replay:
+        _save_replay_with_checkpoints(runner, log_dir)
     if args_cli.resume_path is not None:
         resume_path = retrieve_file_path(args_cli.resume_path)
         print(f"[INFO] Loading model checkpoint from: {resume_path}")
@@ -166,6 +230,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: FlashSACRunnerCfg):
         if args_cli.reset_optimizers:
             load_cfg = {"actor": True, "critic": True, "optimizer": False, "iteration": False}
         runner.load(resume_path, load_cfg=load_cfg)
+        if not args_cli.reset_optimizers:
+            runner.current_learning_iteration += 1  # the checkpoint was saved after that iteration's update
+        if args_cli.save_replay and not args_cli.reset_optimizers:
+            _load_replay_for(runner, log_dir, resume_path)
         if args_cli.reset_action_scaling:
             old_scale = runner.alg.actor.action_scale.detach().clone()
             runner.alg.actor.set_action_scaling(env.action_bias.to(runner.alg.actor.action_scale.device),
@@ -187,6 +255,38 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: FlashSACRunnerCfg):
         init_at_random_ep_len=getattr(agent_cfg, "init_at_random_ep_len", True),
     )
     env.close()
+
+
+def _replay_paths(log_dir: str) -> tuple[str, str]:
+    return os.path.join(log_dir, "replay_latest.pt"), os.path.join(log_dir, "replay_latest.json")
+
+
+def _save_replay_with_checkpoints(runner, log_dir: str) -> None:
+    """After each model_*.pt, write the online buffer atomically, tagged with that checkpoint's file name."""
+    save_model = runner.save
+
+    def save(path: str, infos: dict | None = None) -> None:
+        save_model(path, infos)
+        buf, tag = _replay_paths(log_dir)
+        runner.alg.replay_buffer.save(buf + ".tmp")
+        os.replace(buf + ".tmp", buf)
+        with open(tag + ".tmp", "w") as f:
+            json.dump({"model": os.path.basename(path), "num_in_buffer": runner.alg.replay_buffer._num_in_buffer}, f)
+        os.replace(tag + ".tmp", tag)
+
+    runner.save = save
+
+
+def _load_replay_for(runner, log_dir: str, resume_path: str) -> None:
+    buf, tag = _replay_paths(log_dir)
+    if not os.path.exists(tag):
+        print(f"[INFO] No saved replay buffer in {log_dir}; resuming with an empty online buffer", flush=True)
+        return
+    meta = json.load(open(tag))
+    if meta["model"] != os.path.basename(resume_path):
+        raise RuntimeError(f"replay_latest.pt belongs to {meta['model']}, not {os.path.basename(resume_path)}")
+    runner.alg.replay_buffer.load(buf)
+    print(f"[INFO] Restored {runner.alg.replay_buffer._num_in_buffer} online transitions from {buf}", flush=True)
 
 
 if __name__ == "__main__":

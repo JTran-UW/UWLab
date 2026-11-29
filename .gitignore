@@ -74,3 +74,4 @@ tests/
 
 # run_in_sif.sh writable overlay / cache
 .sif_overlay/
+.venv_vlm/

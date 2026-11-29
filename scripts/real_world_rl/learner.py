@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import argparse
 import copy
+import glob
 import os
+import signal
 import sys
 import time
 
@@ -33,6 +35,13 @@ from rsl_rl_flashsac.runners import OffPolicyRunner  # noqa: E402
 from uwlab_rl.flashsac.export import build_stochastic_policy  # noqa: E402
 
 RESET_LOAD_CFG = {"actor": True, "critic": True, "optimizer": False, "iteration": False}
+SHUTDOWN = {"signal": None}  # set by SIGTERM / SIGINT: finish the current episode, save, exit 0
+
+
+def request_shutdown(signum, frame) -> None:
+    if SHUTDOWN["signal"] is None:
+        print(f"[learner] signal {signum}: finishing the current episode, then saving and exiting", flush=True)
+    SHUTDOWN["signal"] = signum
 
 
 class QueueEnv:
@@ -157,7 +166,14 @@ class Learner:
         self.publish()
         start, idle_since = self.n_episodes, time.time()
         while self.n_episodes < max_episodes:
+            if SHUTDOWN["signal"] is not None:
+                print(f"[learner] shutdown: saving at {self.n_episodes} episodes", flush=True)
+                break
             if not protocol.ready(self.root, self.n_episodes):
+                stop = protocol.read_stop(self.root)
+                if stop is not None and self.n_episodes >= stop:
+                    print(f"[learner] actor stopped at {stop} episodes: saving and exiting", flush=True)
+                    break
                 if idle_timeout and time.time() - idle_since > idle_timeout:
                     print(f"[learner] idle for {idle_timeout:.0f} s, stopping at {self.n_episodes} episodes", flush=True)
                     break
@@ -192,7 +208,8 @@ def main() -> None:
     p.add_argument("--root", required=True, help="Queue dir (episodes/, labels/, policies/).")
     p.add_argument("--agent_yaml", required=True, help="params/agent.yaml of the pretraining run.")
     p.add_argument("--init_checkpoint", help="Pretrained model_*.pt to finetune (fresh optimizers).")
-    p.add_argument("--resume", help="Learner checkpoint to continue from (re-ingests the queue).")
+    p.add_argument("--resume", help="Learner checkpoint to continue from (re-ingests the queue); 'auto' = newest "
+                                    "model_*.pt in --log_dir if any, else start from --init_checkpoint.")
     p.add_argument("--recipe", help="YAML of dotted agent-cfg overrides, e.g. algorithm.mini_batch_size: 512.")
     p.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE", help="Extra dotted overrides (YAML values).")
     p.add_argument("--total_updates", type=int, required=True, help="Cosine LR horizon in updates.")
@@ -208,8 +225,16 @@ def main() -> None:
     p.add_argument("--state_dim", type=int, default=19)
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--publish_only", action="store_true", help="Load, publish the stochastic policy, and exit.")
     a = p.parse_args()
-    assert bool(a.init_checkpoint) != bool(a.resume), "give exactly one of --init_checkpoint / --resume"
+    signal.signal(signal.SIGTERM, request_shutdown)
+    signal.signal(signal.SIGINT, request_shutdown)
+    if a.resume == "auto":
+        ckpts = sorted(glob.glob(os.path.join(a.log_dir, "model_*.pt")), key=lambda q: int(q.split("_")[-1][:-3]))
+        a.resume = ckpts[-1] if ckpts else None
+        assert a.resume or a.init_checkpoint, "--resume auto found no checkpoint and no --init_checkpoint was given"
+    elif a.resume:
+        assert not a.init_checkpoint, "give one of --init_checkpoint / --resume"
 
     with open(a.agent_yaml) as f:
         cfg = yaml.unsafe_load(f)
@@ -234,10 +259,26 @@ def main() -> None:
                       image_shape=tuple(int(x) for x in a.image_shape.split(",")), state_dim=a.state_dim,
                       episode_length=a.episode_length)
     if a.resume:
+        print(f"[learner] resuming from {a.resume}", flush=True)
         learner.resume(a.resume)
     else:
         learner.load_init(a.init_checkpoint)
     print(f"[learner] start at episode {learner.n_episodes}, update_step {learner.alg.update_step}", flush=True)
+    alg, ac = learner.alg, cfg["algorithm"]
+    rb, eb = alg.replay_buffer, getattr(alg, "expert_buffer", None)
+    em = getattr(eb, "metadata", {}) if eb is not None else {}
+    print(f"[learner] effective: n_steps {alg.n_steps} gamma {alg.gamma} | batch {ac['mini_batch_size']} x "
+          f"1 per update (utd {a.utd} = {a.utd * a.episode_length:g} updates per {a.episode_length}-step episode) | actor every "
+          f"{alg.actor_update_period} | replay {rb._max_length} (min {rb._min_length}) on {rb._device} | expert ratio "
+          f"{alg.expert_ratio} buffer {eb.size if eb is not None else 0} (n_step {em.get('n_step')}, success "
+          f"{em.get('success_rate')}, {os.path.basename(str(ac.get('expert_buffer_path')))}) | lr {ac['learning_rate_peak']}->"
+          f"{ac['learning_rate_end']} actor {ac.get('actor_learning_rate')} temp {ac.get('temperature_learning_rate')} | "
+          f"target entropy {alg.temp_target_entropy:.3f} | aux {getattr(alg, 'aux_group', '')!r} | "
+          f"policy_ema {ac.get('policy_ema')} | critic_backup {getattr(alg, 'critic_backup', 'learned')} "
+          f"({getattr(alg, 'critic_backup_reduce', '-')}) | device {alg.device}", flush=True)
+    if a.publish_only:
+        print(f"[learner] published {learner.publish()}", flush=True)
+        return
     learner.run(a.max_episodes, a.save_every, a.poll, a.idle_timeout)
 
 

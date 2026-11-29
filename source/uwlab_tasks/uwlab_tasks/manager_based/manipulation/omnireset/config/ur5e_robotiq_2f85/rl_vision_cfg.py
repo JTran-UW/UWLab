@@ -125,6 +125,8 @@ class Ur5eRobotiq2f85RelCartesianOSCVisionCfg(Ur5eRobotiq2f85RelCartesianOSCTrai
         self.episode_length_s = 1.0e6
         self.events.reset_from_reset_states.params["max_states"] = None
         self.events.reset_from_reset_states.params["max_joint_vel"] = -1.0
+        self.events.reset_from_reset_states.params["state_indices"] = None
+        self.events.reset_from_reset_states.params["pin_per_env"] = False
         # symmetric success is opt-in (env.commands.task_command.symmetric_success=true)
         self.commands.task_command.insertive_symmetry = PEG_SYMMETRY
         self.commands.task_command.receptive_symmetry = HOLE_SYMMETRY

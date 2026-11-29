@@ -1,0 +1,42 @@
+# ur5e sim2sim: run #5 final (model_19999, live actor) finetuned for 1000 episodes on the 1-env recipe against a sim
+# "robot" with an OSC stiffness gap (osc_kp_{xyz,rpy}_scale = GAP_SCALE); oracle labels. Paths are repo-relative.
+root: runs/ur5e_sim2sim_kpGAP_SCALE
+
+runtimes:
+  sif: [bash, run_sif31.sh]
+
+learner:
+  runtime: sif
+  gpu: 0
+  agent_yaml: checkpoints/run5_sparse_m19999/params/agent.yaml
+  init_checkpoint: checkpoints/run5_sparse_m19999/model_19999.pt
+  recipe: scripts/real_world_rl/recipe_1env.yaml
+  set:
+    - algorithm.expert_buffer_path=experts/omnireset_newton_symppo_ft2500_flashsac_rgbcolor_wristside_sysid_aux_real2sim_v4_armjoints_visrandperstep_sparse.pt
+  total_updates: 160000      # cosine horizon: 1000 episodes x 160 steps at UTD 1
+  utd: 1.0
+  save_every: 25
+  logger: tensorboard
+
+actor:
+  runtime: sif
+  gpu: 1
+  max_episodes: 1000
+  seed: 0
+  env:
+    type: sim
+    task: OmniReset-Ur5eRobotiq2f85-RelCartesianOSC-Vision-FlashSAC-WristSide-Sysid-Aux-RGB-Real2SimV4-ArmJoints-VisRand4s-v0
+    seed: 0
+    overrides:
+      - presets=newton_mjwarp,newton_renderer
+      - env.sim.physics.solver_cfg.njmax=400
+      - env.scene.insertive_object=peg
+      - env.scene.receptive_object=peghole
+      - env.rewards.ee_asset_distance=null
+      - env.rewards.dense_success_reward=null
+      - env.events.dynamics_gap.params.osc_kp_xyz_scale=GAP_SCALE
+      - env.events.dynamics_gap.params.osc_kp_rpy_scale=GAP_SCALE
+
+labeler:
+  runtime: sif
+  type: oracle
