@@ -1,5 +1,7 @@
 # Sim2sim finetuning recipe (FlashSAC-RGB, 1 env)
 
+> **Superseded:** the current best recipe (UTD 1 with mix + guard + delay) is in [README.md](README.md). This file documents the older base recipe.
+
 Best recipe so far for finetuning a pretrained vision FlashSAC policy online, one episode at a time, under a dynamics gap.
 It is the recipe the real-robot run uses (`configs/ur5e_real_clip_n1.yaml`).
 
