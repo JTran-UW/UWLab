@@ -42,6 +42,14 @@ UWLAB_JTRAN_ASSETS_REVISION = "72ed85943fdc7a9af690c3c1775e807baf32c0aa"  # bran
 
 UWLAB_JTRAN_ASSETS_DIR = f"{UWLAB_JTRAN_ASSETS_REPO}/resolve/{UWLAB_JTRAN_ASSETS_REVISION}"
 
+UWLAB_NEWTON_ASSETS_REPO = "https://huggingface.co/datasets/jtran-uw/uwlab-assets"
+"""HuggingFace dataset repository holding assets corrected for the Newton backend."""
+
+UWLAB_NEWTON_ASSETS_REVISION = "e55776463be1a6d2e3a3db5722e18da06841e2c6"  # branch newton
+"""Pinned commit of :data:`UWLAB_NEWTON_ASSETS_REPO`; its assets load on Newton and are unchanged on PhysX."""
+
+UWLAB_NEWTON_ASSETS_DIR = f"{UWLAB_NEWTON_ASSETS_REPO}/resolve/{UWLAB_NEWTON_ASSETS_REVISION}"
+
 
 def _extract_revision_and_relative_path(url: str) -> tuple[str, str]:
     """Split a HuggingFace resolve URL into ``(revision, repo-relative path)``.

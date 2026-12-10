@@ -141,9 +141,9 @@ class ProgressContext(ManagerTermBase):
             )
         )
         # yaw could be different
-        e_x, e_y, _ = math_utils.euler_xyz_from_quat(insertive_asset_in_receptive_asset_frame_quat)
-        self.euler_xy_distance[:] = math_utils.wrap_to_pi(e_x).abs() + math_utils.wrap_to_pi(e_y).abs()
-        self.xyz_distance[:] = torch.norm(insertive_asset_in_receptive_asset_frame_pos, dim=1)
+        self.xyz_distance[:], self.euler_xy_distance[:] = task_command.alignment_error(
+            insertive_asset_in_receptive_asset_frame_pos, insertive_asset_in_receptive_asset_frame_quat
+        )
         self.position_aligned[:] = self.xyz_distance < success_position_threshold
         self.orientation_aligned[:] = self.euler_xy_distance < success_orientation_threshold
         self.success[:] = self.orientation_aligned & self.position_aligned
@@ -217,3 +217,20 @@ class collision_free(ManagerTermBase):
         collision_free = self.collision_analyzer(env, all_env_ids)
 
         return collision_free
+
+
+class SuccessLatch(ManagerTermBase):
+    """Zero reward; latches per-env success_once (peg aligned with the hole) for Success Guided Sampling.
+
+    Reward terms run before resets within a step, so the latch includes the final step of an episode.
+    ``MultiResetManager`` reads ``latch`` for the envs it resets and clears it.
+    """
+
+    def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRLEnv):
+        super().__init__(cfg, env)
+        self.latch = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+
+    def __call__(self, env: ManagerBasedRLEnv) -> torch.Tensor:
+        cmd = env.command_manager.get_term("task_command")
+        self.latch |= cmd.orientation_aligned & cmd.position_aligned
+        return torch.zeros(env.num_envs, device=env.device)

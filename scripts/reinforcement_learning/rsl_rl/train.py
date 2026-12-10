@@ -35,6 +35,11 @@ parser.add_argument(
     "--resume_path", type=str, default=None,
     help="Direct path to a checkpoint file to resume from (bypasses log directory search).",
 )
+parser.add_argument("--cameras", action="store_true", default=False, help="Enable camera sensors (vision tasks).")
+parser.add_argument(
+    "--resume_weights_only", action="store_true", default=False,
+    help="With --resume_path: load only actor/critic weights (fresh optimizer, iteration 0), e.g. for converted checkpoints.",
+)
 parser.add_argument(
     "--ray-proc-id", "-rid", type=int, default=None, help="Automatically configured by Ray integration, otherwise None."
 )
@@ -43,6 +48,8 @@ cli_args.add_rsl_rl_args(parser)
 # append AppLauncher cli args
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
+if args_cli.cameras:
+    args_cli.enable_cameras = True
 
 # always enable cameras to record video
 if args_cli.video:
@@ -62,7 +69,7 @@ import importlib.metadata as metadata
 from packaging import version
 
 # check minimum supported rsl-rl version
-RSL_RL_VERSION = "5.4.1"
+RSL_RL_VERSION = "5.4.2"
 installed_version = metadata.version("rsl-rl-lib")
 if version.parse(installed_version) < version.parse(RSL_RL_VERSION):
     cmd = [sys.executable, "-m", "pip", "install", "-e", "source/uwlab_rl[rsl-rl]"]
@@ -94,6 +101,7 @@ from isaaclab.utils.dict import print_dict
 from isaaclab.utils.io import dump_yaml
 
 from isaaclab_rl.rsl_rl import RslRlBaseRunnerCfg, RslRlVecEnvWrapper
+from uwlab_rl.env_guards import apply_newton_env_guards
 
 import isaaclab_tasks  # noqa: F401
 import uwlab_tasks  # noqa: F401
@@ -123,7 +131,9 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     )
 
     # make config compatible with installed rsl-rl version
-    agent_cfg = cli_args.sanitize_rsl_rl_cfg(agent_cfg)
+    # the deprecation shim targets on-policy model cfgs; the off-policy (SAC) cfg is already in the 5.x layout
+    if agent_cfg.class_name != "OffPolicyRunner":
+        agent_cfg = cli_args.sanitize_rsl_rl_cfg(agent_cfg)
 
     # set the environment seed
     # note: certain randomizations occur in the environment initialization so we set the seed here
@@ -196,13 +206,24 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         env = gym.wrappers.RecordVideo(env, **video_kwargs)
 
     # wrap around environment for rsl-rl
-    env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
+    if agent_cfg.class_name == "OffPolicyRunner":
+        from uwlab_rl.rsl_rl.off_policy_vecenv_wrapper import RslRlOffPolicyVecEnvWrapper
+
+        env = RslRlOffPolicyVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
+    else:
+        env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
+    apply_newton_env_guards(env)
 
     # create runner from rsl-rl
     if agent_cfg.class_name == "OnPolicyRunner":
         runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
     elif agent_cfg.class_name == "DistillationRunner":
         runner = DistillationRunner(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
+    elif agent_cfg.class_name == "OffPolicyRunner":
+        # rsl_rl SAC is not in the pinned rsl_rl (uw-v5.4.2); it needs the off-policy branch
+        from rsl_rl.runners import OffPolicyRunner
+
+        runner = OffPolicyRunner(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
     else:
         raise ValueError(f"Unsupported runner class: {agent_cfg.class_name}")
     # write git state to logs
@@ -211,14 +232,21 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     if agent_cfg.resume or agent_cfg.algorithm.class_name == "Distillation":
         print(f"[INFO]: Loading model checkpoint from: {resume_path}")
         # load previously trained model
-        runner.load(resume_path)
+        if args_cli.resume_weights_only:
+            runner.load(resume_path, load_cfg={"actor": True, "critic": True, "optimizer": False, "iteration": False})
+            ref = torch.load(resume_path, weights_only=False, map_location="cpu")["actor_state_dict"]["mlp.0.weight"]
+            got = runner.alg.get_policy().mlp[0].weight.detach().cpu()
+            print(f"[INFO]: weights-only load: actor mlp.0.weight sum {got.sum().item():.6f} (checkpoint {ref.sum().item():.6f})")
+            assert torch.equal(got, ref), "actor weights did not load"
+        else:
+            runner.load(resume_path)
 
     # dump the configuration into log-directory
     dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
     dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
 
     # run training
-    runner.learn(num_learning_iterations=agent_cfg.max_iterations, init_at_random_ep_len=True)
+    runner.learn(num_learning_iterations=agent_cfg.max_iterations, init_at_random_ep_len=agent_cfg.init_at_random_ep_len)
 
     # close the simulator
     env.close()
