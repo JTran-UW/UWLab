@@ -14,7 +14,6 @@ from __future__ import annotations
 import contextlib
 import importlib.metadata as metadata
 import os
-
 import torch
 
 
@@ -76,11 +75,16 @@ def attach_expert_envs(runner, env, task: str, device: str) -> None:
     arms = getattr(term, "holdout_arm", None)
     if arms is not None and bool((arms >= 0).any()):
         alg.set_holdout_arms(arms)
-    print(f"[expert_envs] {int(mask.sum())}/{mask.numel()} envs execute {checkpoint} ({alg.expert_obs_group} obs)",
-          flush=True)
+    print(
+        f"[expert_envs] {int(mask.sum())}/{mask.numel()} envs execute {checkpoint} ({alg.expert_obs_group} obs)",
+        flush=True,
+    )
     ids = alg.set_explorer_envs(mask.numel()) if hasattr(alg, "set_explorer_envs") else None
     if ids is not None:
         if hasattr(term, "set_explorer_ids"):
             term.set_explorer_ids(ids)
-        print(f"[explorer] {ids.numel()}/{mask.numel()} envs act with the explorer actor (resync every "
-              f"{alg.explorer_resync_every} update calls)", flush=True)
+        print(
+            f"[explorer] {ids.numel()}/{mask.numel()} envs act with the explorer actor (resync every "
+            f"{alg.explorer_resync_every} update calls)",
+            flush=True,
+        )

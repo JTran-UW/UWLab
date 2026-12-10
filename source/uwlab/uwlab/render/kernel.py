@@ -1,3 +1,8 @@
+# Copyright (c) 2024-2026, The UW Lab Project Developers. (https://github.com/uw-lab/UWLab/blob/main/CONTRIBUTORS.md).
+# All Rights Reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-FileCopyrightText: Copyright (c) 2026 The UW Lab Project Developers
 # SPDX-License-Identifier: Apache-2.0
@@ -11,9 +16,10 @@ import warp as wp
 from newton._src.geometry import GeoType
 from newton._src.sensors.warp_raytrace import raytrace, textures, tiling
 from newton._src.sensors.warp_raytrace.types import RenderOrder
-from newton._src.utils.color import ColorSpace, srgb_to_linear_wp, linear_to_srgb_wp
-from .types import IBL_ROUGHNESS_LEVELS, SUN_SLOTS, SceneData, FrameData, Outputs
-from .shading import basis, brdf, ggx_specular, sample_ggx, sample_environment, environment, normal_from_map
+from newton._src.utils.color import ColorSpace, linear_to_srgb_wp, srgb_to_linear_wp
+
+from .shading import basis, brdf, environment, ggx_specular, normal_from_map, sample_environment, sample_ggx
+from .types import IBL_ROUGHNESS_LEVELS, SUN_SLOTS, FrameData, Outputs, SceneData
 
 
 @wp.struct
@@ -210,7 +216,9 @@ def create_kernel(config, state, clear, optix=None):
         radius = wp.sqrt(u1)
         phi = 2.0 * wp.pi * u2
         onward = wp.normalize(
-            tangent * (radius * wp.cos(phi)) + bitangent * (radius * wp.sin(phi)) + normal * wp.sqrt(wp.max(1.0 - u1, 0.0))
+            tangent * (radius * wp.cos(phi))
+            + bitangent * (radius * wp.sin(phi))
+            + normal * wp.sqrt(wp.max(1.0 - u1, 0.0))
         )
         point = origin + direction * bounce.distance
         if occluded(scene, world, point + normal * 1.0e-4, onward, 1.0e8):
@@ -285,7 +293,9 @@ def create_kernel(config, state, clear, optix=None):
                     )
                     / wp.pi
                 )
-                reflected = wp.quat_rotate_inv(scene.environment_orientation[world], wp.normalize(2.0 * wp.dot(n, view) * n - view))
+                reflected = wp.quat_rotate_inv(
+                    scene.environment_orientation[world], wp.normalize(2.0 * wp.dot(n, view) * n - view)
+                )
                 reflected_u = wp.atan2(reflected[1], reflected[0]) / (2.0 * wp.pi) + 0.5 + rotation
                 reflected_v = wp.acos(wp.clamp(reflected[2], -1.0, 1.0)) / wp.pi
                 level = wp.clamp(surf.roughness, 0.0, 1.0) * float(wp.static(IBL_ROUGHNESS_LEVELS - 1))
@@ -396,12 +406,18 @@ def create_kernel(config, state, clear, optix=None):
                         sun_color = scene.environment_sun_color[env * wp.static(SUN_SLOTS) + sun]
                         if sun_color[0] + sun_color[1] + sun_color[2] > 0.0:
                             sd = scene.environment_sun_direction[env * wp.static(SUN_SLOTS) + sun]
-                            d = wp.vec3f(wp.cos(turn) * sd[0] - wp.sin(turn) * sd[1], wp.sin(turn) * sd[0] + wp.cos(turn) * sd[1], sd[2])
+                            d = wp.vec3f(
+                                wp.cos(turn) * sd[0] - wp.sin(turn) * sd[1],
+                                wp.sin(turn) * sd[0] + wp.cos(turn) * sd[1],
+                                sd[2],
+                            )
                             d = wp.quat_rotate(scene.environment_orientation[world], d)
                             nl = wp.dot(n, d)
                             if nl > 0.0 and wp.dot(d, hit.normal) > 0.0:
                                 if not occluded(scene, world, origin, d, 1.0e8):
-                                    flux = sun_color * (scene.environment_intensity[world] * nl * float(scene.path_samples))
+                                    flux = sun_color * (
+                                        scene.environment_intensity[world] * nl * float(scene.path_samples)
+                                    )
                                     sharp_light += wp.cw_mul(diffuse_weight, flux) / wp.pi  # unfiltered: crisp shadows
                                     h = wp.normalize(view + d)
                                     nh = wp.max(wp.dot(n, h), 0.0)
@@ -612,7 +628,14 @@ def create_kernel(config, state, clear, optix=None):
                                     bp = point + hit.normal * 1.0e-4 + reflected * bounce.distance
                                     bs = surface(scene, bounce, bp)
                                     secondary = shade(
-                                        scene, world, bounce, bp, -reflected, bs, index + sample * 17011 + frame.seed * 104729, -1
+                                        scene,
+                                        world,
+                                        bounce,
+                                        bp,
+                                        -reflected,
+                                        bs,
+                                        index + sample * 17011 + frame.seed * 104729,
+                                        -1,
                                     )
                                     incoming = secondary.color
                                 weight = ggx_specular(

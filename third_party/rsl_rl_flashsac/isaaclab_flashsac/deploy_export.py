@@ -1,3 +1,8 @@
+# Copyright (c) 2024-2026, The UW Lab Project Developers. (https://github.com/uw-lab/UWLab/blob/main/CONTRIBUTORS.md).
+# All Rights Reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
 # Copyright (c) 2022-2026, The Isaac Lab Project Developers.
 # All rights reserved.
 # Original code is licensed under BSD-3-Clause.
@@ -22,12 +27,11 @@ from __future__ import annotations
 
 import copy
 import os
+import torch
+import yaml
 from datetime import datetime
 from importlib import metadata as importlib_metadata
 from typing import TYPE_CHECKING, Any
-
-import torch
-import yaml
 
 if TYPE_CHECKING:
     from tensordict import TensorDict

@@ -46,7 +46,9 @@ class VisitedStateBuffer:
         self.device = torch.device(device)
         self.paths = leaf_paths(template)
         self.storage = [
-            torch.zeros((self.capacity, *get_path(template, p).shape[1:]), dtype=get_path(template, p).dtype, device=self.device)
+            torch.zeros(
+                (self.capacity, *get_path(template, p).shape[1:]), dtype=get_path(template, p).dtype, device=self.device
+            )
             for p in self.paths
         ]
         self.src_env = torch.full((self.capacity,), -1, dtype=torch.long, device=self.device)

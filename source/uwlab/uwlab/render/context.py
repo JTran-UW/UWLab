@@ -1,21 +1,26 @@
+# Copyright (c) 2024-2026, The UW Lab Project Developers. (https://github.com/uw-lab/UWLab/blob/main/CONTRIBUTORS.md).
+# All Rights Reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-FileCopyrightText: Copyright (c) 2026 The UW Lab Project Developers
 # SPDX-License-Identifier: Apache-2.0
 """Extended launch path for Newton 1.5.2; geometry/BVH ownership stays upstream."""
 
-from dataclasses import astuple, replace
-from pathlib import Path
 import logging
 import math
-
 import numpy as np
+from dataclasses import astuple, replace
+from pathlib import Path
+
 import warp as wp
 from newton._src.sensors.warp_raytrace.render_context import RenderContext as NewtonRenderContext
-from newton._src.sensors.warp_raytrace.types import TextureData, RenderOrder
-from .types import ENV_SAMPLE_HEIGHT, ENV_SAMPLE_WIDTH, SUN_SLOTS, RenderConfig, SceneData, FrameData, Outputs, Material
-from .kernel import create_kernel
-from .ibl import precompute_ibl, precompute_brdf_lut
+from newton._src.sensors.warp_raytrace.types import RenderOrder, TextureData
 
+from .ibl import precompute_brdf_lut, precompute_ibl
+from .kernel import create_kernel
+from .types import ENV_SAMPLE_HEIGHT, ENV_SAMPLE_WIDTH, SUN_SLOTS, FrameData, Material, Outputs, RenderConfig, SceneData
 
 _IBL_CACHE = {}
 _OPTIX_MAX_LAUNCH = 1 << 30
@@ -38,12 +43,11 @@ def _float_texture(pixels, device):
     return record
 
 
-
-
 def extract_suns(pixels: np.ndarray, clamp: float, cluster_deg: float = 10.0):
     """Radiance above ``clamp`` (what path lighting clips) as up to ``SUN_SLOTS`` directional lights in the map frame
     (z up, u = 0.5 along +x): directions (x, y, z, angular radius [rad]) and colours (radiance x solid angle). The
-    brightest excess texel seeds each light, which takes the excess within ``cluster_deg``; the rest goes to the nearest."""
+    brightest excess texel seeds each light, which takes the excess within ``cluster_deg``; the rest goes to the nearest.
+    """
     direction = np.zeros((SUN_SLOTS, 4), np.float32)
     color = np.zeros((SUN_SLOTS, 3), np.float32)
     if clamp <= 0.0:
@@ -53,8 +57,14 @@ def extract_suns(pixels: np.ndarray, clamp: float, cluster_deg: float = 10.0):
     theta = np.pi * (np.arange(height) + 0.5) / height
     phi = 2.0 * np.pi * ((np.arange(width) + 0.5) / width - 0.5)
     omega = (2.0 * np.pi / width) * (np.pi / height) * np.sin(theta)[:, None]
-    dirs = np.stack(np.broadcast_arrays(np.sin(theta)[:, None] * np.cos(phi)[None], np.sin(theta)[:, None] * np.sin(phi)[None],
-                                        np.cos(theta)[:, None]), -1)
+    dirs = np.stack(
+        np.broadcast_arrays(
+            np.sin(theta)[:, None] * np.cos(phi)[None],
+            np.sin(theta)[:, None] * np.sin(phi)[None],
+            np.cos(theta)[:, None],
+        ),
+        -1,
+    )
     weight = (excess @ np.array([0.2126, 0.7152, 0.0722])) * omega
     remaining = weight > 0.0
     for slot in range(SUN_SLOTS):
@@ -70,10 +80,13 @@ def extract_suns(pixels: np.ndarray, clamp: float, cluster_deg: float = 10.0):
         color[slot] = (excess * (omega * member)[..., None]).sum((0, 1))
         remaining &= ~member
     if remaining.any():  # keep the total energy: the rest goes to the light it is closest to
-        nearest = np.argmax(np.stack([np.where(color[k].sum() > 0, dirs @ direction[k, :3], -2.0) for k in range(SUN_SLOTS)]), 0)
+        nearest = np.argmax(
+            np.stack([np.where(color[k].sum() > 0, dirs @ direction[k, :3], -2.0) for k in range(SUN_SLOTS)]), 0
+        )
         for slot in range(SUN_SLOTS):
             color[slot] += (excess * (omega * (remaining & (nearest == slot)))[..., None]).sum((0, 1))
     return direction, color
+
 
 class RenderContext(NewtonRenderContext):
     Config = RenderConfig
@@ -146,7 +159,9 @@ class RenderContext(NewtonRenderContext):
         self.environment_ids = wp.full(self.world_count, value=-1, dtype=wp.int32, device=self.device)
         self.environment_rotation = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
         # map frame -> world rotation of each world's environment map (identity: z-up latlong)
-        self.environment_orientation = wp.array([wp.quat_identity(dtype=wp.float32)] * self.world_count, dtype=wp.quatf, device=self.device)
+        self.environment_orientation = wp.array(
+            [wp.quat_identity(dtype=wp.float32)] * self.world_count, dtype=wp.quatf, device=self.device
+        )
         self.environment_intensity = wp.ones(self.world_count, dtype=wp.float32, device=self.device)
         self.environment_ambient = wp.zeros(self.world_count, dtype=wp.vec3f, device=self.device)
         self.environment_mean = wp.zeros(1, dtype=wp.vec3f, device=self.device)
@@ -330,8 +345,12 @@ class RenderContext(NewtonRenderContext):
         else:
             self.ibl_brdf_data = wp.array([], dtype=TextureData, device=self.device)
         if suns:
-            self.environment_sun_direction = wp.array(np.concatenate([s[0] for s in suns]), dtype=wp.vec4f, device=self.device)
-            self.environment_sun_color = wp.array(np.concatenate([s[1] for s in suns]), dtype=wp.vec3f, device=self.device)
+            self.environment_sun_direction = wp.array(
+                np.concatenate([s[0] for s in suns]), dtype=wp.vec4f, device=self.device
+            )
+            self.environment_sun_color = wp.array(
+                np.concatenate([s[1] for s in suns]), dtype=wp.vec3f, device=self.device
+            )
         self.environment_cdf = (
             wp.array(np.concatenate(cdfs), dtype=wp.float32, device=self.device)
             if cdfs

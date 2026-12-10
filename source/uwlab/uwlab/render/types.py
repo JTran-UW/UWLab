@@ -1,13 +1,20 @@
+# Copyright (c) 2024-2026, The UW Lab Project Developers. (https://github.com/uw-lab/UWLab/blob/main/CONTRIBUTORS.md).
+# All Rights Reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
 # SPDX-License-Identifier: BSD-3-Clause
 """Instance-owned render settings and persistent buffers; no global Newton patches."""
 
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
 from numbers import Integral
 
 import warp as wp
 from newton._src.geometry import Gaussian
-from newton._src.sensors.warp_raytrace.types import MeshData, RenderConfig as NewtonRenderConfig, TextureData
+from newton._src.sensors.warp_raytrace.types import MeshData
+from newton._src.sensors.warp_raytrace.types import RenderConfig as NewtonRenderConfig
+from newton._src.sensors.warp_raytrace.types import TextureData
 
 ENV_SAMPLE_WIDTH = 128
 ENV_SAMPLE_HEIGHT = 64

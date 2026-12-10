@@ -109,7 +109,8 @@ class OmniReset_FlashSACRGB4096SysidAuxRunnerCfg(OmniReset_FlashSACRGB4096SysidR
 @configclass
 class OmniReset_FlashSACDino3MAPRunnerCfg(OmniReset_FlashSACRGB4096SysidAuxRunnerCfg):
     """The max-sysid aux pixel recipe on frozen DINOv3 ViT-S/16 patch tokens (``dino_tokens``, fp16 in the buffer)
-    through a trained MAP head (8 queries per camera); images are augmented in the env, so no update-time augmentation."""
+    through a trained MAP head (8 queries per camera); images are augmented in the env, so no update-time augmentation.
+    """
 
     obs_groups = {"actor": ["dino_tokens", "vision_state"], "critic": ["dino_tokens", "vision_state"]}
 

@@ -16,7 +16,6 @@ from isaaclab.managers import SceneEntityCfg
 from isaaclab.utils import configclass
 
 from ... import mdp as task_mdp
-
 from .physics_presets import joint_pos_obs
 from .rl_state_cfg import (
     POSE_OBS_CLIP,

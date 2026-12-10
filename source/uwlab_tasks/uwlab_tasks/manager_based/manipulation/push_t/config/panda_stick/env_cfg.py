@@ -19,8 +19,8 @@ from isaaclab.managers import SceneEntityCfg
 from isaaclab.managers import TerminationTermCfg as DoneTerm
 from isaaclab.sensors import TiledCameraCfg
 from isaaclab.utils import configclass
-from isaaclab_physx.physics import PhysxCfg
 from isaaclab_newton.renderers import NewtonWarpRendererCfg
+from isaaclab_physx.physics import PhysxCfg
 
 from uwlab_assets.robots.panda_stick import (
     PANDA_STICK_ARM_JOINTS,

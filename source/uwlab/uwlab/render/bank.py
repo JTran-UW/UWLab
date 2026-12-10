@@ -1,3 +1,8 @@
+# Copyright (c) 2024-2026, The UW Lab Project Developers. (https://github.com/uw-lab/UWLab/blob/main/CONTRIBUTORS.md).
+# All Rights Reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
 # SPDX-License-Identifier: BSD-3-Clause
 """Texture and environment-map banks for appearance randomization: many source images reduced to render size once
 and cached on disk, so that large sets (hundreds of 4k maps) load in seconds and fit GPU memory."""
@@ -5,10 +10,9 @@ and cached on disk, so that large sets (hundreds of 4k maps) load in seconds and
 from __future__ import annotations
 
 import hashlib
+import numpy as np
 import os
 from pathlib import Path
-
-import numpy as np
 
 TEXTURE_SIZES = (256, 128, 64)
 """Square mip levels kept per bank texture; the randomizer picks one by the texture's projected scale."""
@@ -43,7 +47,9 @@ def load_texture_bank(paths, sizes=TEXTURE_SIZES) -> np.ndarray:
         for index, path in enumerate(paths):
             image = Image.open(path).convert("RGBA")
             for level, size in zip(levels, sizes):
-                level[index] = np.asarray(image.resize((size, size), Image.BOX if image.width >= size else Image.BILINEAR))
+                level[index] = np.asarray(
+                    image.resize((size, size), Image.BOX if image.width >= size else Image.BILINEAR)
+                )
         _save(cache, **{f"level{i}": level for i, level in enumerate(levels)})
     bank = np.empty((len(paths), len(sizes)), dtype=object)
     for index in range(len(paths)):

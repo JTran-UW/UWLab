@@ -1,3 +1,8 @@
+# Copyright (c) 2024-2026, The UW Lab Project Developers. (https://github.com/uw-lab/UWLab/blob/main/CONTRIBUTORS.md).
+# All Rights Reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
 # SPDX-License-Identifier: BSD-3-Clause
 """HDR camera response and per-world planar-depth conversion."""
 
@@ -76,28 +81,36 @@ def planar_depth(
 
 def create_camera_mapper(mode: str, blur: float = 0.0):
     """Tone mapping with linear white balance and a lightweight display-noise approximation."""
-    assert mode in ('linear', 'reinhard', 'aces')
+    assert mode in ("linear", "reinhard", "aces")
     read = _create_hdr_reader(blur)
 
-    @wp.kernel(enable_backward=False, module='unique')
-    def apply(hdr: wp.array4d[wp.vec3f], rgba: wp.array4d[wp.uint32], exposure: wp.array[wp.float32],
-              white_balance: wp.array[wp.vec3f], response: wp.array[wp.vec4f], frame: int):
+    @wp.kernel(enable_backward=False, module="unique")
+    def apply(
+        hdr: wp.array4d[wp.vec3f],
+        rgba: wp.array4d[wp.uint32],
+        exposure: wp.array[wp.float32],
+        white_balance: wp.array[wp.vec3f],
+        response: wp.array[wp.vec4f],
+        frame: int,
+    ):
         world, camera, y, x = wp.tid()
         c = wp.cw_mul(read(hdr, world, camera, y, x), white_balance[world]) * wp.pow(2.0, exposure[world])
         for i in range(3):
             v = wp.max(c[i], 0.0)
-            if wp.static(mode == 'reinhard'):
+            if wp.static(mode == "reinhard"):
                 v = v / (1.0 + v)
-            elif wp.static(mode == 'aces'):
-                v = wp.clamp(v*(2.51*v+.03)/(v*(2.43*v+.59)+.14), 0.0, 1.0)
+            elif wp.static(mode == "aces"):
+                v = wp.clamp(v * (2.51 * v + 0.03) / (v * (2.43 * v + 0.59) + 0.14), 0.0, 1.0)
             c[i] = wp.clamp(v, 0.0, 1.0)
         c = linear_to_srgb_wp(c)
         params = response[world]
-        rng = wp.rand_init(int(params[3]) + frame*7919 + world*104729, (camera*hdr.shape[2]+y)*hdr.shape[3]+x)
+        rng = wp.rand_init(
+            int(params[3]) + frame * 7919 + world * 104729, (camera * hdr.shape[2] + y) * hdr.shape[3] + x
+        )
         for i in range(3):
-            v = wp.pow(wp.max(c[i], 0.0), 1.0/params[0])
-            sigma = wp.sqrt(params[1]*params[1] + params[2]*params[2]*v)
-            c[i] = wp.clamp(v + sigma*wp.randn(rng), 0.0, 1.0)
+            v = wp.pow(wp.max(c[i], 0.0), 1.0 / params[0])
+            sigma = wp.sqrt(params[1] * params[1] + params[2] * params[2] * v)
+            c[i] = wp.clamp(v + sigma * wp.randn(rng), 0.0, 1.0)
         rgba[world, camera, y, x] = pack_rgba_to_uint32(c, 1.0)
 
     return apply

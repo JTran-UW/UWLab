@@ -1,3 +1,8 @@
+# Copyright (c) 2024-2026, The UW Lab Project Developers. (https://github.com/uw-lab/UWLab/blob/main/CONTRIBUTORS.md).
+# All Rights Reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
 # Copyright (c) 2021-2026, The RSL-RL Project Developers.
 # All rights reserved.
 # Original code is licensed under BSD-3-Clause.
@@ -14,9 +19,9 @@
 from __future__ import annotations
 
 import importlib
+import torch
 from collections.abc import Callable
 
-import torch
 from rsl_rl.utils import resolve_callable as _rsl_resolve_callable
 
 _LOCAL_MODULES = (

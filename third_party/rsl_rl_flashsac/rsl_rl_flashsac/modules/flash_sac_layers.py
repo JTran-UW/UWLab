@@ -1,3 +1,8 @@
+# Copyright (c) 2024-2026, The UW Lab Project Developers. (https://github.com/uw-lab/UWLab/blob/main/CONTRIBUTORS.md).
+# All Rights Reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
 # Copyright (c) 2021-2026, The RSL-RL Project Developers.
 # All rights reserved.
 # Original code is licensed under BSD-3-Clause.
@@ -13,7 +18,6 @@
 # class-level attribute annotations when these layers are scripted for policy export.
 
 import math
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F

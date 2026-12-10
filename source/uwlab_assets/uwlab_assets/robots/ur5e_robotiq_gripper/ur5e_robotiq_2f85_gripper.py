@@ -64,9 +64,7 @@ def spawn_ur5e_without_physics_materials(prim_path, cfg, translation=None, orien
     for root in roots:
         stage = root.GetStage()
         material_paths = {
-            str(child.GetPath())
-            for child in Usd.PrimRange(root)
-            if any(child.HasAPI(api) for api in material_apis)
+            str(child.GetPath()) for child in Usd.PrimRange(root) if any(child.HasAPI(api) for api in material_apis)
         }
         if not material_paths:
             continue

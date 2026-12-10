@@ -1,3 +1,8 @@
+# Copyright (c) 2024-2026, The UW Lab Project Developers. (https://github.com/uw-lab/UWLab/blob/main/CONTRIBUTORS.md).
+# All Rights Reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
 # Copyright (c) 2021-2026, The RSL-RL Project Developers.
 # All rights reserved.
 # Original code is licensed under BSD-3-Clause.
@@ -12,11 +17,10 @@
 from __future__ import annotations
 
 import os
-from collections import deque
-from typing import Any
-
 import torch
+from collections import deque
 from tensordict import TensorDict
+from typing import Any
 
 # A transition/batch is a dict with keys: observation, action, reward, terminated, truncated,
 # next_observation. Observations are TensorDicts of observation groups; the rest are tensors.

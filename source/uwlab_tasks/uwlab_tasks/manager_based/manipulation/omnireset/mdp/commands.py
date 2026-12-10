@@ -101,15 +101,25 @@ class TaskCommand(TaskDependentCommand):
         self.success_orientation_threshold: float = receptive_meta.get("success_thresholds").get("orientation")
         self.symmetry_groups = None
         if cfg.symmetric_success:
-            ins_sym = symmetry.read_symmetry({"symmetry": cfg.insertive_symmetry} if cfg.insertive_symmetry else insertive_meta)
-            rec_sym = symmetry.read_symmetry({"symmetry": cfg.receptive_symmetry} if cfg.receptive_symmetry else receptive_meta)
-            self.symmetry_groups = (symmetry.symmetry_group(ins_sym).to(self.device), symmetry.symmetry_group(rec_sym).to(self.device))
+            ins_sym = symmetry.read_symmetry(
+                {"symmetry": cfg.insertive_symmetry} if cfg.insertive_symmetry else insertive_meta
+            )
+            rec_sym = symmetry.read_symmetry(
+                {"symmetry": cfg.receptive_symmetry} if cfg.receptive_symmetry else receptive_meta
+            )
+            self.symmetry_groups = (
+                symmetry.symmetry_group(ins_sym).to(self.device),
+                symmetry.symmetry_group(rec_sym).to(self.device),
+            )
             self.receptive_offset_tensors = (
                 torch.tensor(self.receptive_asset_offset.pos, device=self.device),
                 torch.tensor(self.receptive_asset_offset.quat, device=self.device),
             )
-            print(f"[task_command] symmetric success: {len(self.symmetry_groups[0])} insertive x "
-                  f"{len(self.symmetry_groups[1])} receptive symmetric versions", flush=True)
+            print(
+                f"[task_command] symmetric success: {len(self.symmetry_groups[0])} insertive x "
+                f"{len(self.symmetry_groups[1])} receptive symmetric versions",
+                flush=True,
+            )
 
         self.metrics["average_rot_align_error"] = torch.zeros(self.num_envs, device=self.device)
         self.metrics["average_pos_align_error"] = torch.zeros(self.num_envs, device=self.device)
@@ -168,7 +178,9 @@ class TaskCommand(TaskDependentCommand):
     def alignment_error(self, rel_pos: torch.Tensor, rel_quat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Position error and |roll| + |pitch| (yaw ignored) of the insertive alignment frame in the receptive one."""
         if self.symmetry_groups is not None:
-            return symmetry.symmetric_alignment_error(rel_pos, rel_quat, self.receptive_offset_tensors, *self.symmetry_groups)
+            return symmetry.symmetric_alignment_error(
+                rel_pos, rel_quat, self.receptive_offset_tensors, *self.symmetry_groups
+            )
         e_x, e_y, _ = math_utils.euler_xyz_from_quat(rel_quat)
         return torch.norm(rel_pos, dim=1), math_utils.wrap_to_pi(e_x).abs() + math_utils.wrap_to_pi(e_y).abs()
 

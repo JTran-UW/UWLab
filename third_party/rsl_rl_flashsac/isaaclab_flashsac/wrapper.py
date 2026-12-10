@@ -1,3 +1,8 @@
+# Copyright (c) 2024-2026, The UW Lab Project Developers. (https://github.com/uw-lab/UWLab/blob/main/CONTRIBUTORS.md).
+# All Rights Reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
 # Copyright (c) 2022-2026, The Isaac Lab Project Developers.
 # All rights reserved.
 # Original code is licensed under BSD-3-Clause.
@@ -13,13 +18,13 @@
 
 from __future__ import annotations
 
+import torch
 import warnings
 from functools import partial
+from tensordict import TensorDict
 from typing import Any
 
-import torch
 from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
-from tensordict import TensorDict
 
 
 class FlashSACVecEnvWrapper(RslRlVecEnvWrapper):

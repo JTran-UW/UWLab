@@ -12,8 +12,8 @@ metallic and specular level.
 
 from __future__ import annotations
 
-import re
 import os
+import re
 import torch
 from typing import TYPE_CHECKING
 
@@ -205,7 +205,11 @@ class RandomizeRtxLook(ManagerTermBase):
 
         def draw(fn, n_rows, *tail, **kw):
             if not seeds:
-                return fn(n_rows, *tail, device=device, **kw) if fn is not torch.randint else fn(kw.pop("low"), kw.pop("high"), (n_rows, *tail), device=device, **kw)
+                return (
+                    fn(n_rows, *tail, device=device, **kw)
+                    if fn is not torch.randint
+                    else fn(kw.pop("low"), kw.pop("high"), (n_rows, *tail), device=device, **kw)
+                )
             if fn is torch.randint:
                 lo_, hi_ = kw.pop("low"), kw.pop("high")
                 return torch.cat([fn(lo_, hi_, (1, *tail), device=device, generator=g, **kw) for g in gens])[inverse]
@@ -219,15 +223,21 @@ class RandomizeRtxLook(ManagerTermBase):
             maps = draw(torch.randint, n, low=1, high=self.sky_count, dtype=torch.int32)
             intensity, rotation = uniform(sky_intensity_range, n), uniform(sky_rotation_range, n)
             # OmniReset's randomize_hdri: a uniformly random 3D orientation of the sky dome (not only its yaw)
-            orientation = torch.nn.functional.normalize(draw(torch.randn, n, 4), dim=1) if sky_random_orientation else None
+            orientation = (
+                torch.nn.functional.normalize(draw(torch.randn, n, 4), dim=1) if sky_random_orientation else None
+            )
         else:
             maps = torch.zeros(n, device=device, dtype=torch.int32)
             intensity = torch.full((n,), float(sky_intensity_range[0]), device=device)
             rotation = torch.full((n,), float(sky_rotation_range[0]), device=device)
         for renderer in self.renderers:
             renderer.set_environment(
-                ids, ambient=torch.full((n, 3), float(dome), device=device), map_ids=maps, intensity=intensity,
-                rotation=rotation, orientation=orientation if randomize else None,
+                ids,
+                ambient=torch.full((n, 3), float(dome), device=device),
+                map_ids=maps,
+                intensity=intensity,
+                rotation=rotation,
+                orientation=orientation if randomize else None,
             )
             renderer.set_exposure(ids, exposure)
             renderer.set_lights(None, None, [[False] * 3] * n, env_ids=ids)  # the dome is the only light
@@ -238,7 +248,11 @@ class RandomizeRtxLook(ManagerTermBase):
             if seeds:  # the untextured-surface tints too: one draw per seed
                 tg = [torch.Generator(device=device).manual_seed(int(u) + 100003) for u in uniq]
                 lo_t, hi_t = (torch.as_tensor(v, dtype=torch.float32, device=device) for v in diffuse_tint_range)
-                self.tints[ids] = (lo_t + (hi_t - lo_t) * torch.cat([torch.rand(1, self.tints.shape[1], 3, device=device, generator=g) for g in tg]))[inverse]
+                self.tints[ids] = (
+                    lo_t
+                    + (hi_t - lo_t)
+                    * torch.cat([torch.rand(1, self.tints.shape[1], 3, device=device, generator=g) for g in tg])
+                )[inverse]
         model = NewtonManager.get_model()
         colors = wp.to_torch(model.shape_color)
         for k, (name, shapes) in enumerate(zip(surfaces, self.shapes)):
@@ -261,10 +275,16 @@ class RandomizeRtxLook(ManagerTermBase):
                 # mip level by projected scale: one more halving per doubling of the repeats per metre
                 level = torch.log2(scale / texture_scale_range[0]).floor().clamp(0, bank.shape[1] - 1).long()
                 texture = bank[(pick * bank.shape[0]).long().clamp_max(bank.shape[0] - 1), level]
-                wp.to_torch(context.shape_texture_ids)[flat] = repeat(torch.where(textured, texture, -1)).to(torch.int32)
+                wp.to_torch(context.shape_texture_ids)[flat] = repeat(torch.where(textured, texture, -1)).to(
+                    torch.int32
+                )
                 wp.launch(
                     _write_materials,
                     dim=flat.numel(),
-                    inputs=[wp.from_torch(flat.to(torch.int32).contiguous()), *(wp.from_torch(v) for v in material), context.materials],
+                    inputs=[
+                        wp.from_torch(flat.to(torch.int32).contiguous()),
+                        *(wp.from_torch(v) for v in material),
+                        context.materials,
+                    ],
                     device=model.device,
                 )

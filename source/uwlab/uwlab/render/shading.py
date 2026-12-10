@@ -1,9 +1,15 @@
+# Copyright (c) 2024-2026, The UW Lab Project Developers. (https://github.com/uw-lab/UWLab/blob/main/CONTRIBUTORS.md).
+# All Rights Reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
 # SPDX-License-Identifier: BSD-3-Clause
 """Linear-light GGX helpers and texture coordinates for the Newton extension."""
 
 import warp as wp
 from newton._src.geometry import GeoType
 from newton._src.sensors.warp_raytrace import raytrace
+
 from .types import ENV_SAMPLE_BINS, ENV_SAMPLE_HEIGHT, ENV_SAMPLE_WIDTH, SceneData
 
 
@@ -97,7 +103,9 @@ def sample_environment(scene: SceneData, world: int, choice: float, jitter_u: fl
     theta = wp.pi * v
     phi = 2.0 * wp.pi * (u - 0.5 - scene.environment_rotation[world])
     sine = wp.sin(theta)
-    direction = wp.quat_rotate(scene.environment_orientation[world], wp.vec3f(sine * wp.cos(phi), sine * wp.sin(phi), wp.cos(theta)))
+    direction = wp.quat_rotate(
+        scene.environment_orientation[world], wp.vec3f(sine * wp.cos(phi), sine * wp.sin(phi), wp.cos(theta))
+    )
     pdf = (
         scene.environment_probability[base + cell]
         * float(wp.static(ENV_SAMPLE_BINS))

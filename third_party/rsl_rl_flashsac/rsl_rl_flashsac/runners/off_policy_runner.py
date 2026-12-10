@@ -1,3 +1,8 @@
+# Copyright (c) 2024-2026, The UW Lab Project Developers. (https://github.com/uw-lab/UWLab/blob/main/CONTRIBUTORS.md).
+# All Rights Reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
 # Copyright (c) 2021-2026, The RSL-RL Project Developers.
 # All rights reserved.
 # Original code is licensed under BSD-3-Clause.
@@ -13,14 +18,13 @@ from __future__ import annotations
 
 import os
 import time
-
 import torch
+
 from rsl_rl.env import VecEnv
 from rsl_rl.extensions import resolve_symmetry_config
 from rsl_rl.runners import OnPolicyRunner
 from rsl_rl.utils import check_nan
 from rsl_rl.utils.logger import Logger
-
 from rsl_rl_flashsac.algorithms import FlashSAC
 from rsl_rl_flashsac.utils import resolve_callable
 
@@ -230,21 +234,35 @@ class OffPolicyRunner(OnPolicyRunner):
             alg = self.alg
             rows = (torch.arange(steps)[:, None] * ne + torch.tensor(env_ids)[None]).flatten()
             with torch.no_grad():
-                td = TensorDict({k: v[rows.to(v.device)].to(alg.device) for k, v in rb._observations.items()},
-                                batch_size=[rows.numel()])
+                td = TensorDict(
+                    {k: v[rows.to(v.device)].to(alg.device) for k, v in rb._observations.items()},
+                    batch_size=[rows.numel()],
+                )
                 if hasattr(alg, "_encode"):
                     td = alg._feature_td(alg._encode(td, alg.encoder))
                 mean, std = alg.actor.get_mean_and_std(alg.actor.flatten_obs(td), training=False)
             extra["policy_mean"] = mean.view(steps, len(env_ids), -1).cpu()
             extra["policy_std"] = std.view(steps, len(env_ids), -1).cpu()
-        torch.save({**extra,
-            "obs": {k: series(rb._observations[k]) for k in img_keys},
-            "reward": series(rb._rewards), "terminated": series(rb._terminateds), "truncated": series(rb._truncateds),
-            "dtype": str(rb._obs_storage_dtype), "num_envs": ne, "steps": steps, "start_idx": rb._current_idx,
-            "env_ids": env_ids, "n_step": rb._n_step,
-            "batch": {k: batch["observation"][k][:64].cpu() for k in img_keys},
-            "batch_expert": {k: batch["observation"][k][-min(n_exp, 64):].cpu() for k in img_keys} if n_exp else {},
-        }, path)
+        torch.save(
+            {
+                **extra,
+                "obs": {k: series(rb._observations[k]) for k in img_keys},
+                "reward": series(rb._rewards),
+                "terminated": series(rb._terminateds),
+                "truncated": series(rb._truncateds),
+                "dtype": str(rb._obs_storage_dtype),
+                "num_envs": ne,
+                "steps": steps,
+                "start_idx": rb._current_idx,
+                "env_ids": env_ids,
+                "n_step": rb._n_step,
+                "batch": {k: batch["observation"][k][:64].cpu() for k in img_keys},
+                "batch_expert": (
+                    {k: batch["observation"][k][-min(n_exp, 64) :].cpu() for k in img_keys} if n_exp else {}
+                ),
+            },
+            path,
+        )
         print(f"[dump_replay] {steps} steps x envs {env_ids} of {img_keys} ({rb._obs_storage_dtype}) -> {path}")
 
     def save(self, path: str, infos: dict | None = None) -> None:

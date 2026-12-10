@@ -1,3 +1,8 @@
+# Copyright (c) 2024-2026, The UW Lab Project Developers. (https://github.com/uw-lab/UWLab/blob/main/CONTRIBUTORS.md).
+# All Rights Reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
 # Copyright (c) 2021-2026, The RSL-RL Project Developers.
 # All rights reserved.
 # Original code is licensed under BSD-3-Clause.
@@ -11,18 +16,17 @@
 
 from __future__ import annotations
 
-import os
 import math
-import warnings
-from collections.abc import Callable, Iterable
-
+import os
 import torch
 import torch.optim as optim
+import warnings
+from collections.abc import Callable, Iterable
+from tensordict import TensorDict
+
 from rsl_rl.env import VecEnv
 from rsl_rl.extensions import Symmetry
 from rsl_rl.utils import resolve_obs_groups
-from tensordict import TensorDict
-
 from rsl_rl_flashsac.models import FlashSACActor, FlashSACCritic, FlashSACTemperature
 from rsl_rl_flashsac.modules.flash_sac_layers import safe_tanh_log_det_jacobian
 from rsl_rl_flashsac.storage import MemoryEfficientTorchUniformBuffer, TorchUniformBuffer
@@ -210,8 +214,12 @@ class FlashSAC:
         self.gamma = gamma
         self.n_steps = n_steps
         self.actor_bc_alpha = actor_bc_alpha
-        assert actor_update in ("grad_q", "best_of_n", "awac", "softq"), \
-            f"actor_update must be grad_q, best_of_n, awac or softq, got {actor_update!r}"
+        assert actor_update in (
+            "grad_q",
+            "best_of_n",
+            "awac",
+            "softq",
+        ), f"actor_update must be grad_q, best_of_n, awac or softq, got {actor_update!r}"
         assert actor_update == "grad_q" or actor_bc_alpha == 0.0, "best_of_n does not combine with actor_bc_alpha"
         assert actor_bon_n >= 1
         self.actor_update = actor_update
@@ -223,7 +231,9 @@ class FlashSAC:
         self._bon_sums: dict[str, float] = {}
         assert actor_softq_temp > 0
         self.actor_softq_temp = actor_softq_temp
-        self.actor_train_std = bool(actor_train_std)  # False: best_of_n / softq log-likelihood with the std detached (mean head only)
+        self.actor_train_std = bool(
+            actor_train_std
+        )  # False: best_of_n / softq log-likelihood with the std detached (mean head only)
         assert awac_lambda > 0 and awac_samples >= 1
         self.awac_lambda, self.awac_max_weight, self.awac_samples = awac_lambda, awac_max_weight, awac_samples
         self.awac_online_only = awac_online_only
@@ -436,16 +446,14 @@ class FlashSAC:
         # Record transition and insert into replay buffer
         if self._last_obs is None or self._last_actions is None:
             raise RuntimeError("FlashSAC.process_env_step() called before act().")
-        self.replay_buffer.add(
-            {
-                "observation": self._last_obs,
-                "action": self._last_actions,
-                "reward": rew.reshape(-1),
-                "terminated": terminated,
-                "truncated": truncated,
-                "next_observation": true_next_obs,
-            }
-        )
+        self.replay_buffer.add({
+            "observation": self._last_obs,
+            "action": self._last_actions,
+            "reward": rew.reshape(-1),
+            "terminated": terminated,
+            "truncated": truncated,
+            "next_observation": true_next_obs,
+        })
         self._last_obs = None
         self._last_actions = None
         self.actor.reset(dones)
@@ -580,18 +588,29 @@ class FlashSAC:
         """Debug (FLASHSAC_RANK_CHECK=1): max |difference| to rank 0 of all weights and running stats (must be 0), and a
         checksum of this rank's newest replay observations (must differ across ranks)."""
         out = {}
-        groups = {"actor": list(self.actor.parameters()), "critic": list(self.critic.parameters()),
-                  "temperature": list(self.temperature.parameters()), "running_stats": self._running_stat_buffers()}
+        groups = {
+            "actor": list(self.actor.parameters()),
+            "critic": list(self.critic.parameters()),
+            "temperature": list(self.temperature.parameters()),
+            "running_stats": self._running_stat_buffers(),
+        }
         for name, tensors in groups.items():
             flat = torch.cat([t.reshape(-1).float() for t in tensors])
             ref = flat.clone()
             torch.distributed.broadcast(ref, src=0)
             out[name] = float((flat - ref).abs().max())
         sample = self.replay_buffer.sample()
-        first = next(iter(sample["observation"].values())) if hasattr(sample["observation"], "values") else sample["observation"]
-        print(f"[rank_check] rank {self.gpu_global_rank} max|w - w_rank0|: "
-              + " ".join(f"{k}={v:.3e}" for k, v in out.items())
-              + f" | replay sample obs checksum {float(first.float().mean()):.6f}", flush=True)
+        first = (
+            next(iter(sample["observation"].values()))
+            if hasattr(sample["observation"], "values")
+            else sample["observation"]
+        )
+        print(
+            f"[rank_check] rank {self.gpu_global_rank} max|w - w_rank0|: "
+            + " ".join(f"{k}={v:.3e}" for k, v in out.items())
+            + f" | replay sample obs checksum {float(first.float().mean()):.6f}",
+            flush=True,
+        )
 
     def pop_actor_stats(self) -> dict:
         """Mean best_of_n diagnostics since the last call (empty for grad_q)."""
@@ -601,12 +620,18 @@ class FlashSAC:
         return out
 
     def _update_actor_best_of_n(
-        self, actor_obs: torch.Tensor, actor_next_obs: torch.Tensor, critic_obs: torch.Tensor, actions_batch: torch.Tensor
+        self,
+        actor_obs: torch.Tensor,
+        actor_next_obs: torch.Tensor,
+        critic_obs: torch.Tensor,
+        actions_batch: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Best-of-N actor update. Returns (actor_loss, entropy)."""
         b = actor_obs.shape[0]
         with torch.autocast(device_type=self._device_type, dtype=torch.float16, enabled=self.use_amp):
-            mean_all, std_all = self.actor.get_mean_and_std(torch.cat([actor_obs, actor_next_obs], dim=0), training=True)
+            mean_all, std_all = self.actor.get_mean_and_std(
+                torch.cat([actor_obs, actor_next_obs], dim=0), training=True
+            )
             mean, std = mean_all[:b].float(), std_all[:b].float()
             with torch.no_grad():
                 m, s = mean.detach(), std.detach()
@@ -617,7 +642,9 @@ class FlashSAC:
                     raw.append(torch.atanh(actions_batch.float().clamp(-0.999, 0.999)).unsqueeze(0))
                 raw = torch.cat(raw, dim=0)
                 k = raw.shape[0]
-                qs, _ = self.critic.evaluate(critic_obs.repeat(k, 1), torch.tanh(raw).reshape(k * b, -1), training=False)
+                qs, _ = self.critic.evaluate(
+                    critic_obs.repeat(k, 1), torch.tanh(raw).reshape(k * b, -1), training=False
+                )
                 q = torch.minimum(qs[0], qs[1]).float().view(k, b)
                 best = q.argmax(dim=0)
                 raw_best = raw[best, torch.arange(b, device=raw.device)]
@@ -638,7 +665,10 @@ class FlashSAC:
         self.actor_scheduler.step()
         with torch.no_grad():
             self._actor_normalize()
-            stats = {"fit_loss": nll.item(), "q_gain_vs_sample_mean": (q.max(0).values - q[: self.actor_bon_n].mean(0)).mean().item()}
+            stats = {
+                "fit_loss": nll.item(),
+                "q_gain_vs_sample_mean": (q.max(0).values - q[: self.actor_bon_n].mean(0)).mean().item(),
+            }
             if self.actor_bon_include_mean:
                 stats["pick_mean_frac"] = (best == self.actor_bon_n).float().mean().item()
             if self.actor_bon_include_batch:
@@ -649,7 +679,11 @@ class FlashSAC:
         return actor_loss.detach(), entropy.detach()
 
     def _update_actor_resample(
-        self, actor_obs: torch.Tensor, actor_next_obs: torch.Tensor, critic_obs: torch.Tensor, actions_batch: torch.Tensor
+        self,
+        actor_obs: torch.Tensor,
+        actor_next_obs: torch.Tensor,
+        critic_obs: torch.Tensor,
+        actions_batch: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Resampled-action actor update (best_of_n / softq). Candidates: actor_bon_n samples (+ the mean with
         actor_bon_include_mean, + the batch action with actor_bon_include_batch) from the proposal policy (the AWAC
@@ -668,8 +702,10 @@ class FlashSAC:
                 mb, sb = mean.detach(), std.detach()
             else:
                 base_obs = getattr(self, "awac_baseline_obs", None)
-                mb, sb = (x.float() for x in base_actor.get_mean_and_std(
-                    actor_obs if base_obs is None else base_obs, training=False))
+                mb, sb = (
+                    x.float()
+                    for x in base_actor.get_mean_and_std(actor_obs if base_obs is None else base_obs, training=False)
+                )
             raw = [mb.unsqueeze(0) + sb.unsqueeze(0) * torch.randn(self.actor_bon_n, *mb.shape, device=mb.device)]
             if self.actor_bon_include_mean:
                 raw.append(mb.unsqueeze(0))
@@ -707,11 +743,14 @@ class FlashSAC:
         with torch.no_grad():
             self._actor_normalize()
             qr, wr, br = q[:, rows], w[:, rows], best[rows]
-            stats = {"fit_loss": actor_loss.item(), "rows": float(rows.sum().item()),
-                     "q_spread": qr.std(0).mean().item(),
-                     "q_gain_vs_sample_mean": (qr.max(0).values - qr[: self.actor_bon_n].mean(0)).mean().item(),
-                     "w_ess_frac": (1.0 / wr.pow(2).sum(0) / k).mean().item(),
-                     "w_max": wr.max(0).values.mean().item()}
+            stats = {
+                "fit_loss": actor_loss.item(),
+                "rows": float(rows.sum().item()),
+                "q_spread": qr.std(0).mean().item(),
+                "q_gain_vs_sample_mean": (qr.max(0).values - qr[: self.actor_bon_n].mean(0)).mean().item(),
+                "w_ess_frac": (1.0 / wr.pow(2).sum(0) / k).mean().item(),
+                "w_max": wr.max(0).values.mean().item(),
+            }
             if self.actor_bon_include_mean:
                 stats["pick_mean_frac"] = (br == self.actor_bon_n).float().mean().item()
             for key, v in stats.items():
@@ -720,7 +759,11 @@ class FlashSAC:
         return actor_loss.detach(), entropy
 
     def _update_actor_awac(
-        self, actor_obs: torch.Tensor, actor_next_obs: torch.Tensor, critic_obs: torch.Tensor, actions_batch: torch.Tensor
+        self,
+        actor_obs: torch.Tensor,
+        actor_next_obs: torch.Tensor,
+        critic_obs: torch.Tensor,
+        actions_batch: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """AWAC: -E[log pi(a|s) sg(exp(A(s,a)/lambda))] on mini-batch actions, A = Q(s,a) - E_{a''~pi}[Q(s,a'')]
         (min of the two critics; weights clipped at awac_max_weight). Returns (actor_loss, entropy).
@@ -740,13 +783,16 @@ class FlashSAC:
                 mb, sb = mean.detach(), std.detach()
             else:
                 base_obs = getattr(self, "awac_baseline_obs", None)  # pi_ref's own features when it has its own encoder
-                mb, sb = (x.float() for x in base_actor.get_mean_and_std(
-                    actor_obs if base_obs is None else base_obs, training=False))
+                mb, sb = (
+                    x.float()
+                    for x in base_actor.get_mean_and_std(actor_obs if base_obs is None else base_obs, training=False)
+                )
             raw_s = mb.unsqueeze(0) + sb.unsqueeze(0) * torch.randn(k, *mb.shape, device=mb.device)
             samples = torch.tanh(raw_s).reshape(k * b, -1)
             if base_critic is None:
-                qs, _ = self.critic.evaluate(critic_obs.repeat(k + 1, 1), torch.cat([actions_batch.float(), samples]),
-                                             training=False)
+                qs, _ = self.critic.evaluate(
+                    critic_obs.repeat(k + 1, 1), torch.cat([actions_batch.float(), samples]), training=False
+                )
                 q = torch.minimum(qs[0], qs[1]).float().reshape(-1)
                 q_a, q_s = q[:b], q[b:]
             else:
@@ -775,11 +821,14 @@ class FlashSAC:
         with torch.no_grad():
             self._actor_normalize()
             wr, ar = w[rows], adv[rows]
-            stats = {"awac_weight_mean": wr.mean().item(), "awac_adv_std": ar.std().item(),
-                     "awac_ess_frac": (wr.sum() ** 2 / (wr.pow(2).sum() * wr.numel())).item(),
-                     "awac_clip_frac": (wr >= self.awac_max_weight).float().mean().item(),
-                     "awac_rows": float(wr.numel()),
-                     "awac_expert_weight_frac": (w[~online].sum() / w.sum()).item() if n_exp > 0 else 0.0}
+            stats = {
+                "awac_weight_mean": wr.mean().item(),
+                "awac_adv_std": ar.std().item(),
+                "awac_ess_frac": (wr.sum() ** 2 / (wr.pow(2).sum() * wr.numel())).item(),
+                "awac_clip_frac": (wr >= self.awac_max_weight).float().mean().item(),
+                "awac_rows": float(wr.numel()),
+                "awac_expert_weight_frac": (w[~online].sum() / w.sum()).item() if n_exp > 0 else 0.0,
+            }
             for key, v in stats.items():
                 self._bon_sums[key] = self._bon_sums.get(key, 0.0) + v
             self._bon_sums["n"] = self._bon_sums.get("n", 0) + 1
@@ -793,8 +842,10 @@ class FlashSAC:
         actions_batch: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Update the actor. Returns (actor_loss, entropy)."""
-        resample = self.actor_update == "softq" or (self.actor_update == "best_of_n" and (
-            getattr(self, "awac_baseline_actor", None) is not None or self.awac_online_only))
+        resample = self.actor_update == "softq" or (
+            self.actor_update == "best_of_n"
+            and (getattr(self, "awac_baseline_actor", None) is not None or self.awac_online_only)
+        )
         if resample:
             return self._update_actor_resample(actor_obs, actor_next_obs, critic_obs, actions_batch)
         if self.actor_update == "best_of_n":

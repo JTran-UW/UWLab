@@ -83,8 +83,10 @@ class RelCartesianOSCAction(ActionTerm):
         clip_pos, clip_rot = cfg.pose_error_clip
         self._error_clip = None
         if clip_pos > 0 or clip_rot > 0:
-            self._error_clip = torch.tensor([clip_pos if clip_pos > 0 else float("inf")] * 3
-                                            + [clip_rot if clip_rot > 0 else float("inf")] * 3, device=self.device)
+            self._error_clip = torch.tensor(
+                [clip_pos if clip_pos > 0 else float("inf")] * 3 + [clip_rot if clip_rot > 0 else float("inf")] * 3,
+                device=self.device,
+            )
 
         # Buffers
         self._raw_actions = torch.zeros(self.num_envs, 6, device=self.device)

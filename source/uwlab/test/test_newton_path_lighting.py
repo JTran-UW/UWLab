@@ -36,7 +36,9 @@ def build_model(roof_height):
     main = newton.ModelBuilder(up_axis=newton.Axis.Z)
     for w in range(WORLDS):
         b = newton.ModelBuilder(up_axis=newton.Axis.Z)
-        b.add_shape_box(-1, xform=wp.transform((0.0, 0.0, -0.05), wp.quat_identity()), hx=3.0, hy=3.0, hz=0.05, color=BASE)
+        b.add_shape_box(
+            -1, xform=wp.transform((0.0, 0.0, -0.05), wp.quat_identity()), hx=3.0, hy=3.0, hz=0.05, color=BASE
+        )
         if w == 1:
             b.add_shape_box(
                 -1,
@@ -60,22 +62,35 @@ def cameras(device):
         q = wp.quat_from_matrix(wp.mat33(*np.stack([right, up, -forward], axis=1).reshape(-1)))
         return [*eye, q[0], q[1], q[2], q[3]]
 
-    transforms = [look_at(np.array([w * SPACING + 0.9, -0.7, 0.3]), np.array([w * SPACING, 0.0, 0.0])) for w in range(WORLDS)]
+    transforms = [
+        look_at(np.array([w * SPACING + 0.9, -0.7, 0.3]), np.array([w * SPACING, 0.0, 0.0])) for w in range(WORLDS)
+    ]
     transforms = wp.array(np.array(transforms, dtype=np.float32)[None], dtype=wp.transformf, device=device)
     y, x = np.mgrid[0:HEIGHT, 0:WIDTH].astype(np.float32)
     d = np.stack([(x + 0.5 - WIDTH / 2) / FOCAL, (HEIGHT / 2 - y - 0.5) / FOCAL, -np.ones_like(x)], axis=-1)
     d /= np.linalg.norm(d, axis=-1, keepdims=True)
     rays = np.zeros((1, HEIGHT, WIDTH, 2, 3), dtype=np.float32)
     rays[0, :, :, 1] = d
-    intrinsics = np.tile(np.array([[FOCAL, 0, WIDTH / 2], [0, FOCAL, HEIGHT / 2], [0, 0, 1]], dtype=np.float32), (WORLDS, 1, 1))
-    return transforms, wp.array(rays, dtype=wp.vec3f, device=device), wp.array(intrinsics, dtype=wp.mat33f, device=device)
+    intrinsics = np.tile(
+        np.array([[FOCAL, 0, WIDTH / 2], [0, FOCAL, HEIGHT / 2], [0, 0, 1]], dtype=np.float32), (WORLDS, 1, 1)
+    )
+    return (
+        transforms,
+        wp.array(rays, dtype=wp.vec3f, device=device),
+        wp.array(intrinsics, dtype=wp.mat33f, device=device),
+    )
 
 
 class Renderer:
     def __init__(self, model, backend):
         self.model = model
         config = RenderConfig(
-            enable_shadows=False, enable_textures=False, enable_pbr=True, max_distance=50.0, path_samples=1, path_outputs=True
+            enable_shadows=False,
+            enable_textures=False,
+            enable_pbr=True,
+            max_distance=50.0,
+            path_samples=1,
+            path_outputs=True,
         )
         self.context = RenderContext(world_count=model.world_count, device=model.device, config=config, backend=backend)
         self.context.init_from_model(model, load_textures=False)
@@ -83,7 +98,10 @@ class Renderer:
         self.context.lights_active.fill_(False)  # the dome is the only light
         self.transforms, self.rays, self.context.camera_intrinsics = cameras(model.device)
         shape = (model.world_count, 1, HEIGHT, WIDTH)
-        self.out = {name: wp.zeros(shape, dtype=wp.vec3f, device=model.device) for name in ("hdr_color_image", "light_image", "gloss_image", "tint_image", "normal_image")}
+        self.out = {
+            name: wp.zeros(shape, dtype=wp.vec3f, device=model.device)
+            for name in ("hdr_color_image", "light_image", "gloss_image", "tint_image", "normal_image")
+        }
         for name in ("depth_image", "cover_image"):
             self.out[name] = wp.zeros(shape, dtype=wp.float32, device=model.device)
 
@@ -91,7 +109,14 @@ class Renderer:
         self.context.frame_seed, self.context.path_samples = seed, paths
         if self.context.backend == "warp":
             self.model.bvh_refit_shapes(state)
-        self.context.render(self.model, state, camera_transforms=self.transforms, camera_rays=self.rays, clear_data=ClearData(clear_color=0xFF000000), **self.out)
+        self.context.render(
+            self.model,
+            state,
+            camera_transforms=self.transforms,
+            camera_rays=self.rays,
+            clear_data=ClearData(clear_color=0xFF000000),
+            **self.out,
+        )
         wp.synchronize_device(self.model.device)
         return {k.split("_")[0]: v.numpy()[:, 0].copy() for k, v in self.out.items()}
 
@@ -108,7 +133,9 @@ class Renderer:
         light = wp.zeros_like(o["light_image"])
         launch(filter_path_lighting, [scratch[0], scratch[1], *guides, 0, step, light, scratch[2]])
         hdr = wp.clone(o["hdr_color_image"])
-        launch(resolve_path_lighting, [scratch[0], scratch[1], *guides, 0, step, o["tint_image"], o["cover_image"], hdr])
+        launch(
+            resolve_path_lighting, [scratch[0], scratch[1], *guides, 0, step, o["tint_image"], o["cover_image"], hdr]
+        )
         wp.synchronize_device(self.model.device)
         return light.numpy()[:, 0], hdr.numpy()[:, 0]
 
@@ -134,7 +161,9 @@ def run():
     deviation = float(np.abs(open_light - DOME).max())
     check("open floor receives exactly the dome", deviation < 1.0e-4, f"max |light - dome| = {deviation:.2e}")
     tint = a["tint"][0][floor[0]]
-    base = np.array([c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in BASE])  # shape colours are sRGB
+    base = np.array(
+        [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in BASE]
+    )  # shape colours are sRGB
     in_range = bool((tint <= base + 1e-5).all() and (tint >= 0.5 * base).all())
     check("tint is the base colour under the coat", in_range, f"mean {tint.mean(0).round(4)} of base {base.round(4)}")
     gloss = a["gloss"][0][floor[0]].mean()
@@ -147,7 +176,9 @@ def run():
     far = build_model(roof_height=500.0)
     b = Renderer(far, "warp").render(far.state())
     recovered = float(np.abs(b["light"][1][b["depth"][1] > 0.0] - DOME).max())
-    check("negative control: a roof far away changes nothing", recovered < 1.0e-4, f"max |light - dome| = {recovered:.2e}")
+    check(
+        "negative control: a roof far away changes nothing", recovered < 1.0e-4, f"max |light - dome| = {recovered:.2e}"
+    )
 
     # interleaved samples are an unbiased estimate: their mean matches plain random sampling
     reference = np.mean([r.render(state, seed=s, paths=4)["light"][1] for s in range(1, 33)], axis=0)
@@ -159,7 +190,11 @@ def run():
     light, hdr = r.filtered()
     raw_error = float(np.abs(a["light"][1] - reference)[floor[1]].mean())
     filtered_error = float(np.abs(light[1] - reference)[floor[1]].mean())
-    check("filter approaches the converged light", filtered_error < 0.3 * raw_error, f"error {raw_error:.3f} -> {filtered_error:.3f}")
+    check(
+        "filter approaches the converged light",
+        filtered_error < 0.3 * raw_error,
+        f"error {raw_error:.3f} -> {filtered_error:.3f}",
+    )
     drift = float(abs(light[1][floor[1]].mean() - roofed_light.mean()) / roofed_light.mean())
     check("filter keeps the mean", drift < 0.04, f"relative change {drift:.4f}")
     flat = float(np.abs(light[0][floor[0]] - DOME).max())
@@ -178,7 +213,11 @@ def run():
         o = Renderer(model, "optix").render(state)
         worst = max(float(np.abs(a[k] - o[k]).mean()) for k in ("light", "gloss", "tint"))
         differing = float((np.abs(a["light"] - o["light"]).max(-1) > 0.05).mean())
-        check("OptiX matches Warp", worst < 0.02 and differing < 0.01, f"mean abs diff {worst:.2e}, pixels differing {differing:.4f}")
+        check(
+            "OptiX matches Warp",
+            worst < 0.02 and differing < 0.01,
+            f"mean abs diff {worst:.2e}, pixels differing {differing:.4f}",
+        )
 
     print("PATH_LIGHTING_" + ("OK" if not failures else "FAILED: " + ", ".join(failures)), flush=True)
     return failures

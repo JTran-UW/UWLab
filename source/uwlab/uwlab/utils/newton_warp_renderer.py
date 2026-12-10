@@ -7,16 +7,15 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import dataclasses
 import logging
 import os
 import re
+import torch
+from pathlib import Path
 
 import newton
-import torch
 import warp as wp
-
 from isaaclab_newton.physics.newton_manager import NewtonManager
 from isaaclab_newton.renderers.newton_warp_renderer import NewtonWarpRenderer, RenderData
 
@@ -177,6 +176,7 @@ class UWLabNewtonWarpRenderer(NewtonWarpRenderer):
         """Swap the sensor's render context for the UWLab one, configured from the renderer cfg."""
         from newton._src.sensors.warp_raytrace.types import RenderConfig as NewtonRenderConfig
         from newton._src.sensors.warp_raytrace.utils import Utils
+
         from uwlab.render.context import RenderContext
         from uwlab.render.types import RenderConfig
 
@@ -187,9 +187,9 @@ class UWLabNewtonWarpRenderer(NewtonWarpRenderer):
         base_fields = {f.name for f in dataclasses.fields(NewtonRenderConfig)}
         params = {name: getattr(base, name) for name in base_fields}
         if self._patches:
-            params.update(
-                {f.name: getattr(self.cfg, f.name) for f in dataclasses.fields(RenderConfig) if f.name not in base_fields}
-            )
+            params.update({
+                f.name: getattr(self.cfg, f.name) for f in dataclasses.fields(RenderConfig) if f.name not in base_fields
+            })
         params.update(overrides)
         params["path_outputs"] = params.get("path_samples", 0) > 0
         config = RenderConfig(**params)
@@ -212,17 +212,19 @@ class UWLabNewtonWarpRenderer(NewtonWarpRenderer):
         return context
 
     def _initialize_patches(self):
-        from uwlab.render.postprocess import create_tone_mapper, create_camera_mapper
+        from uwlab.render.postprocess import create_camera_mapper, create_tone_mapper
 
         context = self._install_context()
         self._exposure = wp.zeros(context.world_count, dtype=wp.float32, device=context.device)
         blur = float(self.cfg.tone_blur)
         self._tone_mapper = None if self.cfg.tone_mapper == "none" else create_tone_mapper(self.cfg.tone_mapper, blur)
         self._white_balance = wp.full(context.world_count, wp.vec3f(1.0), dtype=wp.vec3f, device=context.device)
-        self._camera_response = wp.full(context.world_count, wp.vec4f(1.0, 0.0, 0.0, 17.0), dtype=wp.vec4f, device=context.device)
+        self._camera_response = wp.full(
+            context.world_count, wp.vec4f(1.0, 0.0, 0.0, 17.0), dtype=wp.vec4f, device=context.device
+        )
         self._response_frame = 0
         if self.cfg.enable_camera_response:
-            assert self.cfg.tone_mapper != "none", 'Camera response requires tone mapping'
+            assert self.cfg.tone_mapper != "none", "Camera response requires tone mapping"
             self._tone_mapper = create_camera_mapper(self.cfg.tone_mapper, blur)
         lo, hi = self.cfg.exposure_range
         if lo > hi or (self._tone_mapper is None and (lo != 0.0 or hi != 0.0)):
@@ -340,7 +342,9 @@ class UWLabNewtonWarpRenderer(NewtonWarpRenderer):
         from uwlab.render.bank import load_texture_bank
 
         bank = load_texture_bank(paths)
-        ids = self._context.add_textures([bank[i, level] for i in range(bank.shape[0]) for level in range(bank.shape[1])])
+        ids = self._context.add_textures(
+            [bank[i, level] for i in range(bank.shape[0]) for level in range(bank.shape[1])]
+        )
         return torch.tensor(ids, device=wp.device_to_torch(self._context.device)).reshape(bank.shape)
 
     def load_environment_bank(self, paths) -> int:
@@ -351,7 +355,9 @@ class UWLabNewtonWarpRenderer(NewtonWarpRenderer):
         self._context.load_environment_maps(list(maps), precompute=False)
         return int(maps.shape[0])
 
-    def set_environment(self, env_ids, *, ambient=None, map_ids=None, intensity=None, rotation=None, orientation=None) -> None:
+    def set_environment(
+        self, env_ids, *, ambient=None, map_ids=None, intensity=None, rotation=None, orientation=None
+    ) -> None:
         """Per-world dome for path lighting: uniform radiance ``ambient`` (n, 3) plus the environment map
         ``map_ids`` scaled by ``intensity``, rotated by ``rotation`` [turns] about its up axis and then by
         ``orientation`` (n, 4) quaternions (x, y, z, w; map frame -> world)."""
@@ -421,7 +427,11 @@ class UWLabNewtonWarpRenderer(NewtonWarpRenderer):
             exposure = getattr(render_data, "uw_exposure", self._exposure)
             inputs = [render_data.outputs.hdr_color_image, render_data.outputs.color_image, exposure]
             if self.cfg.enable_camera_response:
-                inputs += [getattr(render_data, "uw_white_balance", self._white_balance), self._camera_response, self._response_frame]
+                inputs += [
+                    getattr(render_data, "uw_white_balance", self._white_balance),
+                    self._camera_response,
+                    self._response_frame,
+                ]
                 self._response_frame += 1
             wp.launch(
                 self._tone_mapper,

@@ -18,7 +18,6 @@ Pure torch (no simulator imports). Quaternions are xyzw (Isaac Lab 3).
 from __future__ import annotations
 
 import math
-
 import torch
 
 import isaaclab.utils.math as math_utils
@@ -89,11 +88,11 @@ def symmetric_alignment_error(
     off_inv_q = math_utils.quat_inv(off_q)[None].expand(k_h, 4)
     t_q = math_utils.quat_mul(math_utils.quat_mul(off_inv_q, h_inv), off_q[None].expand(k_h, 4))
     t_p = math_utils.quat_apply(off_inv_q, math_utils.quat_apply(h_inv, off_p[None].expand(k_h, 3)) - off_p)
-    pos = t_p[None] + math_utils.quat_apply(t_q[None].expand(n, k_h, 4).reshape(-1, 4), rel_pos.repeat_interleave(k_h, 0)).view(n, k_h, 3)
+    pos = t_p[None] + math_utils.quat_apply(
+        t_q[None].expand(n, k_h, 4).reshape(-1, 4), rel_pos.repeat_interleave(k_h, 0)
+    ).view(n, k_h, 3)
     quat = math_utils.quat_mul(t_q[None].expand(n, k_h, 4).reshape(-1, 4), rel_quat.repeat_interleave(k_h, 0))
-    quat = math_utils.quat_mul(
-        quat.repeat_interleave(k_g, 0), insertive_group.to(rel_pos).repeat(n * k_h, 1)
-    )
+    quat = math_utils.quat_mul(quat.repeat_interleave(k_g, 0), insertive_group.to(rel_pos).repeat(n * k_h, 1))
     e_x, e_y, _ = math_utils.euler_xyz_from_quat(quat)
     tilt = (math_utils.wrap_to_pi(e_x).abs() + math_utils.wrap_to_pi(e_y).abs()).view(n, k_h * k_g)
     tilt, best = tilt.min(dim=1)

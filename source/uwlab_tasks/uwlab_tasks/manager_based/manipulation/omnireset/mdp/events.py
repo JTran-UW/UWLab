@@ -5,7 +5,6 @@
 
 """Event functions for manipulation tasks."""
 
-import zlib
 import logging
 import numpy as np
 import os
@@ -14,6 +13,7 @@ import scipy.stats as stats
 import torch
 import trimesh
 import trimesh.transformations as tra
+import zlib
 from collections.abc import Sequence
 from scipy.spatial.transform import Rotation as R
 
@@ -41,8 +41,8 @@ from uwlab_tasks.manager_based.manipulation.omnireset.mdp import utils
 
 from ..assembly_keypoints import Offset
 from .success_guided_sampler import OutcomeQueue, RollingMean, SuccessGuidedSampler, distributed_world
-from .visited_states import VisitedStateBuffer, build_tree, get_path, leaf_paths
 from .success_monitor_cfg import SuccessMonitorCfg
+from .visited_states import VisitedStateBuffer, build_tree, get_path, leaf_paths
 
 
 def apply_isaac_rtx_settings(
@@ -59,8 +59,11 @@ def apply_isaac_rtx_settings(
     if settings.antialiasing_mode is not None:
         import carb
 
-        print(f"[render_settings] antialiasing {settings.antialiasing_mode}: /rtx/post/aa/op="
-              f"{carb.settings.get_settings().get('/rtx/post/aa/op')}", flush=True)
+        print(
+            f"[render_settings] antialiasing {settings.antialiasing_mode}: /rtx/post/aa/op="
+            f"{carb.settings.get_settings().get('/rtx/post/aa/op')}",
+            flush=True,
+        )
 
 
 def configure_isaac_rtx(env_cfg: ManagerBasedEnvCfg, **settings: bool | str):
@@ -1123,8 +1126,15 @@ class MultiResetManager(ManagerTermBase):
                 candidates = torch.tensor([int(x) for x in os.environ["UWLAB_STATE_INDICES"].split(",")])
             init_indices = candidates.to(env.device)
             num_states.append(len(init_indices))
-            print(f"[MultiResetManager] {reset_types[i]}: {num_states[-1]} of {n_all} states"
-                  + (f" (|joint vel| <= {max_joint_vel})" if max_joint_vel is not None and float(max_joint_vel) > 0 else ""), flush=True)
+            print(
+                f"[MultiResetManager] {reset_types[i]}: {num_states[-1]} of {n_all} states"
+                + (
+                    f" (|joint vel| <= {max_joint_vel})"
+                    if max_joint_vel is not None and float(max_joint_vel) > 0
+                    else ""
+                ),
+                flush=True,
+            )
             self.datasets.append(sample_state_data_set(dataset, init_indices, env.device))
 
         # Normalize probabilities and store dataset lengths
@@ -1143,7 +1153,9 @@ class MultiResetManager(ManagerTermBase):
 
         # Success Guided Sampling over all states of all reset types (global id = offset[type] + local index);
         # probs act as the base measure. sgs_bypass=True falls back to the probs/uniform draw (used for eval).
-        self.state_offsets = torch.cat([torch.zeros(1, dtype=torch.long, device=self.device), self.num_states.cumsum(0)])
+        self.state_offsets = torch.cat(
+            [torch.zeros(1, dtype=torch.long, device=self.device), self.num_states.cumsum(0)]
+        )
         self.state_id = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         self.state_type = torch.repeat_interleave(torch.arange(self.num_tasks, device=self.device), self.num_states)
         self.sgs = None
@@ -1158,10 +1170,14 @@ class MultiResetManager(ManagerTermBase):
             self.sgs_monitor_every = int(sgs_cfg.pop("uniform_monitor_every", 0))
             self.use_holdout_arms = bool(sgs_cfg.pop("holdout_arms", False))
             if self.sgs_monitor_every > 0:
-                monitor_cfg = SuccessMonitorCfg(monitored_history_len=100, num_monitored_data=self.num_tasks, device=env.device)
+                monitor_cfg = SuccessMonitorCfg(
+                    monitored_history_len=100, num_monitored_data=self.num_tasks, device=env.device
+                )
                 self.monitor_success = monitor_cfg.class_type(monitor_cfg)
             base = (self.probs / self.num_states.float())[self.state_type]
-            self.sgs = SuccessGuidedSampler(int(self.num_states.sum()), base_weights=base, device=self.device, **sgs_cfg)
+            self.sgs = SuccessGuidedSampler(
+                int(self.num_states.sum()), base_weights=base, device=self.device, **sgs_cfg
+            )
         # copy of what this term writes to extras["log"]: _reset_idx replaces that dict after the reset events run,
         # so the reset_event_log curriculum term re-emits it
         self.last_log: dict[str, float] = {}
@@ -1171,7 +1187,9 @@ class MultiResetManager(ManagerTermBase):
         every = int(cfg.params.get("expert_env_every", 0) or 0)
         self.expert_mask = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         if every > 0:
-            assert self.sgs is None or self.sgs_async, "expert envs with SGS need sgs.async_outcomes (per-env outcome filtering)"
+            assert (
+                self.sgs is None or self.sgs_async
+            ), "expert envs with SGS need sgs.async_outcomes (per-env outcome filtering)"
             self.expert_mask = torch.arange(self.num_envs, device=self.device) % every == 0
         # SGS monitors: every k-th policy env (expert envs neither feed nor monitor the sampler)
         if self.sgs is not None and getattr(self, "sgs_monitor_every", 0) > 0:
@@ -1182,14 +1200,23 @@ class MultiResetManager(ManagerTermBase):
         if getattr(self, "use_holdout_arms", False):
             ids = self.sgs_monitor.nonzero().flatten()
             self.holdout_arm[ids] = torch.arange(len(ids), device=self.device) % 3
-        self.split_success = {
-            name: RollingMean(int(m.sum()), self.device)
-            for name, m in (("policy_env", ~self.expert_mask & (self.holdout_arm < 0)), ("expert_env", self.expert_mask))
-        } if every > 0 else {}
+        self.split_success = (
+            {
+                name: RollingMean(int(m.sum()), self.device)
+                for name, m in (
+                    ("policy_env", ~self.expert_mask & (self.holdout_arm < 0)),
+                    ("expert_env", self.expert_mask),
+                )
+            }
+            if every > 0
+            else {}
+        )
         if self.split_success:
             for k, name in enumerate(("plain", "best", "worst")):
                 if bool((self.holdout_arm == k).any()):
-                    self.split_success[f"holdout_{name}_env"] = RollingMean(int((self.holdout_arm == k).sum()), self.device)
+                    self.split_success[f"holdout_{name}_env"] = RollingMean(
+                        int((self.holdout_arm == k).sum()), self.device
+                    )
         if self.split_success and bool(self.sgs_monitor.any()):  # uniform-reset policy envs: unbiased under SGS
             self.split_success["monitor_env"] = RollingMean(int(self.sgs_monitor.sum()), self.device)
         self.bon_mask = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
@@ -1199,24 +1226,51 @@ class MultiResetManager(ManagerTermBase):
         vcfg = dict(cfg.params.get("visited") or {})
         self.visited = None
         if vcfg:
-            self.visited_cfg = dict(capacity=1_310_720, capture_fraction=1.0, peg_box_margin_xy=0.15, peg_z_below=0.02,
-                                    peg_z_above=0.30, peg_speed_max=2.0, p_visited=0.0, min_fill=1000)
+            self.visited_cfg = dict(
+                capacity=1_310_720,
+                capture_fraction=1.0,
+                peg_box_margin_xy=0.15,
+                peg_z_below=0.02,
+                peg_z_above=0.30,
+                peg_speed_max=2.0,
+                p_visited=0.0,
+                min_fill=1000,
+            )
             unknown = set(vcfg) - set(self.visited_cfg)
             assert not unknown, f"unknown visited params {unknown}"
             self.visited_cfg.update(vcfg)
             self.visited_paths = leaf_paths(self.datasets[0]["initial_state"])
-            peg = torch.cat([d["initial_state"]["rigid_object"]["insertive_object"]["root_pose"][:, :3] for d in self.datasets])
+            peg = torch.cat(
+                [d["initial_state"]["rigid_object"]["insertive_object"]["root_pose"][:, :3] for d in self.datasets]
+            )
             c = self.visited_cfg
-            self.visited_peg_lo = peg.min(0).values - torch.tensor([c["peg_box_margin_xy"], c["peg_box_margin_xy"], c["peg_z_below"]], device=self.device)
-            self.visited_peg_hi = peg.max(0).values + torch.tensor([c["peg_box_margin_xy"], c["peg_box_margin_xy"], c["peg_z_above"]], device=self.device)
-            self.visited_rules = ("expert_env", "episode_start", "non_finite", "robot_abnormal", "peg_out_of_box",
-                                  "peg_fast", "succeeded", "subsampled")
-            self.visited_counts = torch.zeros(len(self.visited_rules) + 2, dtype=torch.long, device=self.device)  # + seen, kept
+            self.visited_peg_lo = peg.min(0).values - torch.tensor(
+                [c["peg_box_margin_xy"], c["peg_box_margin_xy"], c["peg_z_below"]], device=self.device
+            )
+            self.visited_peg_hi = peg.max(0).values + torch.tensor(
+                [c["peg_box_margin_xy"], c["peg_box_margin_xy"], c["peg_z_above"]], device=self.device
+            )
+            self.visited_rules = (
+                "expert_env",
+                "episode_start",
+                "non_finite",
+                "robot_abnormal",
+                "peg_out_of_box",
+                "peg_fast",
+                "succeeded",
+                "subsampled",
+            )
+            self.visited_counts = torch.zeros(
+                len(self.visited_rules) + 2, dtype=torch.long, device=self.device
+            )  # + seen, kept
             # reset source of each env's current episode (0 dataset, 1 visited) and the expert envs' success by source
             self.reset_source = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
             self.last_visited_reset = None
             n_exp = max(int(self.expert_mask.sum()), 1)
-            self.expert_success_by_source = {"dataset": RollingMean(n_exp, self.device), "visited": RollingMean(n_exp, self.device)}
+            self.expert_success_by_source = {
+                "dataset": RollingMean(n_exp, self.device),
+                "visited": RollingMean(n_exp, self.device),
+            }
             self.visited_reset_rate = RollingMean(n_exp, self.device)
 
     def sgs_update(self, state_ids: torch.Tensor, outcomes: torch.Tensor) -> None:
@@ -1256,7 +1310,11 @@ class MultiResetManager(ManagerTermBase):
         log = self.sgs_stats()
         if monitor_updated:
             rates = self.monitor_success.get_success_rate()
-            log.update({f"Metrics/uniform_success_once_task_{k}": rates[k].item() for k in range(self.num_tasks) if self.probs[k] > 0})
+            log.update({
+                f"Metrics/uniform_success_once_task_{k}": rates[k].item()
+                for k in range(self.num_tasks)
+                if self.probs[k] > 0
+            })
         self._env.extras["log"].update(log)
         self.last_log.update(log)
 
@@ -1296,7 +1354,9 @@ class MultiResetManager(ManagerTermBase):
             "episode_start": env.episode_length_buf == 0,
             "non_finite": ~finite,
             "robot_abnormal": (q.abs() > 100.0).any(dim=1) | (qd.abs() > 2 * qd_lim).any(dim=1),
-            "peg_out_of_box": ((peg_pose[:, :3] < self.visited_peg_lo) | (peg_pose[:, :3] > self.visited_peg_hi)).any(dim=1),
+            "peg_out_of_box": ((peg_pose[:, :3] < self.visited_peg_lo) | (peg_pose[:, :3] > self.visited_peg_hi)).any(
+                dim=1
+            ),
             "peg_fast": peg_vel[:, :3].norm(dim=1) > c["peg_speed_max"],
             "succeeded": cmd.orientation_aligned & cmd.position_aligned,
             "subsampled": torch.rand(self.num_envs, device=self.device) >= c["capture_fraction"],
@@ -1313,15 +1373,21 @@ class MultiResetManager(ManagerTermBase):
         keep = torch.ones(self.num_envs, dtype=torch.bool, device=self.device)
         for m in fails.values():
             keep &= ~m
-        self.visited.push(state, keep, env_ids=torch.arange(self.num_envs, device=self.device),
-                          steps=self._env.episode_length_buf)
-        self.visited_counts += torch.stack([m.sum() for m in fails.values()]
-                                           + [torch.tensor(self.num_envs, device=self.device), keep.sum()])
+        self.visited.push(
+            state, keep, env_ids=torch.arange(self.num_envs, device=self.device), steps=self._env.episode_length_buf
+        )
+        self.visited_counts += torch.stack(
+            [m.sum() for m in fails.values()] + [torch.tensor(self.num_envs, device=self.device), keep.sum()]
+        )
         seen = self.visited_counts[-2].clamp(min=1).float()
-        self.last_log.update({"visited/filled": float(self.visited.filled),
-                              "visited/kept_frac": (self.visited_counts[-1] / seen).item(),
-                              **{f"visited/fail_{r}_frac": (self.visited_counts[i] / seen).item()
-                                 for i, r in enumerate(self.visited_rules)}})
+        self.last_log.update({
+            "visited/filled": float(self.visited.filled),
+            "visited/kept_frac": (self.visited_counts[-1] / seen).item(),
+            **{
+                f"visited/fail_{r}_frac": (self.visited_counts[i] / seen).item()
+                for i, r in enumerate(self.visited_rules)
+            },
+        })
 
     def _visited_reset_ids(self, env_ids: torch.Tensor) -> torch.Tensor:
         """The expert envs among ``env_ids`` that reset to a visited state (each with probability p_visited, once
@@ -1392,8 +1458,11 @@ class MultiResetManager(ManagerTermBase):
         groups = [("policy_env", finished & ~is_expert & (arm < 0) & ~expl), ("expert_env", finished & is_expert)]
         if "explorer_env" in self.split_success:
             groups.append(("explorer_env", finished & expl))
-        groups += [(f"holdout_{n}_env", finished & (arm == k)) for k, n in enumerate(("plain", "best", "worst"))
-                   if f"holdout_{n}_env" in self.split_success]
+        groups += [
+            (f"holdout_{n}_env", finished & (arm == k))
+            for k, n in enumerate(("plain", "best", "worst"))
+            if f"holdout_{n}_env" in self.split_success
+        ]
         if "monitor_env" in self.split_success:
             groups.append(("monitor_env", finished & self.sgs_monitor[env_ids]))
         if "bon_env" in self.split_success:
@@ -2888,10 +2957,20 @@ class apply_dynamics_gap(ManagerTermBase):
     """
 
     KNOBS = (
-        "peg_mass", "socket_mass", "table_mass_scale", "robot_mass_scale",
-        "peg_friction", "socket_friction", "table_friction", "robot_friction",
-        "gripper_stiffness_scale", "gripper_damping_scale",
-        "osc_kp_xyz_scale", "osc_kp_rpy_scale", "osc_damping_ratio_xyz_scale", "osc_damping_ratio_rpy_scale",
+        "peg_mass",
+        "socket_mass",
+        "table_mass_scale",
+        "robot_mass_scale",
+        "peg_friction",
+        "socket_friction",
+        "table_friction",
+        "robot_friction",
+        "gripper_stiffness_scale",
+        "gripper_damping_scale",
+        "osc_kp_xyz_scale",
+        "osc_kp_rpy_scale",
+        "osc_damping_ratio_xyz_scale",
+        "osc_damping_ratio_rpy_scale",
     )
 
     def __init__(self, cfg: EventTermCfg, env: ManagerBasedEnv):
@@ -2902,13 +2981,14 @@ class apply_dynamics_gap(ManagerTermBase):
 
     @staticmethod
     def _sanitize(knobs: dict) -> dict:
-        return {k: (None if v is None or (isinstance(v, (int, float)) and v < 0) else float(v)) for k, v in knobs.items()}
+        return {k: None if v is None or (isinstance(v, (int, float)) and v < 0) else float(v) for k, v in knobs.items()}
 
     def _build(self, knobs: dict):
         """(Re)build the pin sub-terms for the given knob values. Called from __init__ and again from
         __call__ whenever the values passed differ from the ones built — so in-process mutation of
         ``cfg.params`` (e.g. an eval sweep looping over levels in one process) takes effect."""
         from isaaclab.envs.mdp.events import randomize_actuator_gains, randomize_rigid_body_mass
+
         # friction pins go through this module's randomize_rigid_body_material (collider-direct on Newton)
 
         env = self._env
@@ -2916,6 +2996,7 @@ class apply_dynamics_gap(ManagerTermBase):
         self._built_knobs = p
         self._readback_logged = False
         self._sub_terms: list[tuple[ManagerTermBase, dict]] = []
+
         def add(term_cls, params: dict):
             sub_cfg = EventTermCfg(func=term_cls, mode=self.cfg.mode, params=params)
             self._sub_terms.append((term_cls(sub_cfg, env), params))
@@ -2961,9 +3042,16 @@ class apply_dynamics_gap(ManagerTermBase):
                     },
                 )
 
-        self._osc_knobs = {k: p[k] for k in (
-            "osc_kp_xyz_scale", "osc_kp_rpy_scale", "osc_damping_ratio_xyz_scale", "osc_damping_ratio_rpy_scale",
-        ) if p.get(k) is not None}
+        self._osc_knobs = {
+            k: p[k]
+            for k in (
+                "osc_kp_xyz_scale",
+                "osc_kp_rpy_scale",
+                "osc_damping_ratio_xyz_scale",
+                "osc_damping_ratio_rpy_scale",
+            )
+            if p.get(k) is not None
+        }
         self._osc_applied = False
 
         stiffness = p.get("gripper_stiffness_scale")
@@ -3037,16 +3125,26 @@ class apply_dynamics_gap(ManagerTermBase):
         osc_action_name: str = "arm",
     ):
         knobs = self._sanitize({
-            "peg_mass": peg_mass, "socket_mass": socket_mass, "table_mass_scale": table_mass_scale,
-            "robot_mass_scale": robot_mass_scale, "peg_friction": peg_friction, "socket_friction": socket_friction,
-            "table_friction": table_friction, "robot_friction": robot_friction,
-            "gripper_stiffness_scale": gripper_stiffness_scale, "gripper_damping_scale": gripper_damping_scale,
-            "osc_kp_xyz_scale": osc_kp_xyz_scale, "osc_kp_rpy_scale": osc_kp_rpy_scale,
+            "peg_mass": peg_mass,
+            "socket_mass": socket_mass,
+            "table_mass_scale": table_mass_scale,
+            "robot_mass_scale": robot_mass_scale,
+            "peg_friction": peg_friction,
+            "socket_friction": socket_friction,
+            "table_friction": table_friction,
+            "robot_friction": robot_friction,
+            "gripper_stiffness_scale": gripper_stiffness_scale,
+            "gripper_damping_scale": gripper_damping_scale,
+            "osc_kp_xyz_scale": osc_kp_xyz_scale,
+            "osc_kp_rpy_scale": osc_kp_rpy_scale,
             "osc_damping_ratio_xyz_scale": osc_damping_ratio_xyz_scale,
             "osc_damping_ratio_rpy_scale": osc_damping_ratio_rpy_scale,
         })
         if knobs != self._built_knobs:
-            print(f"[dynamics_gap] params changed in-process -> rebuilding pins: { {k: v for k, v in knobs.items() if v is not None} }")
+            print(
+                "[dynamics_gap] params changed in-process -> rebuilding pins:"
+                f" { {k: v for k, v in knobs.items() if v is not None} }"
+            )
             self._build(knobs)
         self._apply_osc_gains(env, env_ids, osc_action_name)
         for term, params in self._sub_terms:
@@ -3059,24 +3157,33 @@ class apply_dynamics_gap(ManagerTermBase):
                     m = asset.data.body_mass.torch
                     if params["operation"] == "abs":
                         m = m.sum(dim=-1)  # rigid objects: one body
-                    print(f"[dynamics_gap] readback {params['asset_cfg'].name} mass: min {float(m.min()):.4f} "
-                          f"max {float(m.max()):.4f} kg")
+                    print(
+                        f"[dynamics_gap] readback {params['asset_cfg'].name} mass: min {float(m.min()):.4f} "
+                        f"max {float(m.max()):.4f} kg"
+                    )
                 elif "static_friction_range" in params:
                     if getattr(term, "_shape_ids", None) is not None:  # Newton: read the model at the colliders
                         import warp as wp
 
                         mu = wp.to_torch(term._manager.get_model().shape_material_mu)[term._shape_ids]
-                        print(f"[dynamics_gap] readback {params['asset_cfg'].name} collider mu: min {float(mu.min()):.3f}"
-                              f" max {float(mu.max()):.3f} ({term._shape_ids.numel()} collider shapes)")
+                        print(
+                            f"[dynamics_gap] readback {params['asset_cfg'].name} collider mu: min {float(mu.min()):.3f}"
+                            f" max {float(mu.max()):.3f} ({term._shape_ids.numel()} collider shapes)"
+                        )
                     else:
                         mat = asset.root_view.get_material_properties()
-                        print(f"[dynamics_gap] readback {params['asset_cfg'].name} static friction: min {mat[..., 0].min():.3f}"
-                              f" max {mat[..., 0].max():.3f}; dynamic: min {mat[..., 1].min():.3f} max {mat[..., 1].max():.3f}")
+                        print(
+                            f"[dynamics_gap] readback {params['asset_cfg'].name} static friction: min"
+                            f" {mat[..., 0].min():.3f} max {mat[..., 0].max():.3f}; dynamic: min"
+                            f" {mat[..., 1].min():.3f} max {mat[..., 1].max():.3f}"
+                        )
                 else:
                     ids = asset.find_joints(["finger_joint"])[0]
                     kp, kd = asset.data.joint_stiffness.torch[:, ids], asset.data.joint_damping.torch[:, ids]
-                    print(f"[dynamics_gap] readback finger_joint stiffness: min {float(kp.min()):.4g} max {float(kp.max()):.4g}"
-                          f"; damping: min {float(kd.min()):.4g} max {float(kd.max()):.4g}")
+                    print(
+                        f"[dynamics_gap] readback finger_joint stiffness: min {float(kp.min()):.4g} max"
+                        f" {float(kp.max()):.4g}; damping: min {float(kd.min()):.4g} max {float(kd.max()):.4g}"
+                    )
 
 
 class randomize_rigid_body_material(ManagerTermBase):
@@ -3137,8 +3244,14 @@ class randomize_rigid_body_material(ManagerTermBase):
     ):
         if self._delegate is not None:
             return self._delegate(
-                env, env_ids, static_friction_range, dynamic_friction_range, restitution_range, num_buckets,
-                asset_cfg, make_consistent,
+                env,
+                env_ids,
+                static_friction_range,
+                dynamic_friction_range,
+                restitution_range,
+                num_buckets,
+                asset_cfg,
+                make_consistent,
             )
         import warp as wp
 

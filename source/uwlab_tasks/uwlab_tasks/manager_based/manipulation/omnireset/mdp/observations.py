@@ -344,7 +344,9 @@ class SymmetricPoseObs(ManagerTermBase):
         if override is not None:
             self.symmetry = symmetry.read_symmetry({"symmetry": override})
         else:
-            self.symmetry = symmetry.read_symmetry(utils.read_metadata_from_usd_directory(self.target.cfg.spawn.usd_path))
+            self.symmetry = symmetry.read_symmetry(
+                utils.read_metadata_from_usd_directory(self.target.cfg.spawn.usd_path)
+            )
 
     def __call__(
         self, env: ManagerBasedEnv, target_asset_cfg: SceneEntityCfg, root_asset_cfg: SceneEntityCfg, symmetry=None
@@ -371,6 +373,7 @@ def position_difference_in_frame(
     target_pos = env.scene[target_asset_cfg.name].data.body_link_pos_w.torch[:, 0]
     origin_pos = env.scene[origin_asset_cfg.name].data.body_link_pos_w.torch[:, 0]
     return math_utils.quat_apply_inverse(frame.data.body_link_quat_w.torch[:, idx], target_pos - origin_pos)
+
 
 class ObjectsPointCloud(ManagerTermBase):
     """Points on several objects' collider meshes, posed every step, in a reference frame. Output (E, sum n, 4):

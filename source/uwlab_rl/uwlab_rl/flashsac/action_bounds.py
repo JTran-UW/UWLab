@@ -7,9 +7,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-
 import torch
+from collections.abc import Sequence
 
 from uwlab_rl.env_guards import apply_newton_env_guards
 
@@ -22,7 +21,9 @@ def make_flashsac_env(env, wrapper_cls, clip_actions, action_bound: str, action_
     """
     per_dim = isinstance(action_bound_scale, Sequence) and not isinstance(action_bound_scale, str)
     wrapped = wrapper_cls(
-        env, clip_actions=clip_actions, action_bound=action_bound,
+        env,
+        clip_actions=clip_actions,
+        action_bound=action_bound,
         action_bound_scale=1.0 if per_dim else action_bound_scale,
     )
     if per_dim:
@@ -35,4 +36,3 @@ def make_flashsac_env(env, wrapper_cls, clip_actions, action_bound: str, action_
         print(f"[flashsac] per-dimension action bounds: {scale.tolist()}", flush=True)
     apply_newton_env_guards(wrapped)
     return wrapped
-

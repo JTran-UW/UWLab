@@ -19,7 +19,13 @@ class ExpertBuffer:
     """Fixed buffer saved by ``scripts/tools/collect_flashsac_expert_buffer.py`` (``TorchUniformBuffer.save``)."""
 
     def __init__(
-        self, path: str, device: str, n_step: int, gamma: float, groups: list[str], mmap: bool = True,
+        self,
+        path: str,
+        device: str,
+        n_step: int,
+        gamma: float,
+        groups: list[str],
+        mmap: bool = True,
         shard: tuple[int, int] | None = None,
     ):
         # memory-map a CPU buffer: its pages are reclaimable page cache rather than process RAM
@@ -34,7 +40,9 @@ class ExpertBuffer:
             assert meta.get(key) == want, f"expert buffer {path}: {key} {meta.get(key)!r} != run's {want!r}"
         # the buffer may hold more groups than the run needs (as UWLab-real-world-rl)
         missing = set(groups) - set(meta.get("obs_groups", []))
-        assert not missing, f"expert buffer {path}: obs_groups {meta.get('obs_groups')!r} lack the run's {sorted(missing)}"
+        assert (
+            not missing
+        ), f"expert buffer {path}: obs_groups {meta.get('obs_groups')!r} lack the run's {sorted(missing)}"
         n = int(data["num_in_buffer"])
 
         def take(v: torch.Tensor) -> torch.Tensor:
@@ -107,9 +115,17 @@ class FlashSACDemo(FlashSAC):
             assert self.symmetry is None, "FlashSACDemo does not support symmetry augmentation"
             rb = self.replay_buffer
             self.expert_buffer = ExpertBuffer(
-                expert_buffer_path, expert_buffer_device or rb._device, self.n_steps, self.gamma, sorted(rb._store_groups),
+                expert_buffer_path,
+                expert_buffer_device or rb._device,
+                self.n_steps,
+                self.gamma,
+                sorted(rb._store_groups),
                 mmap=expert_buffer_mmap,
-                shard=(self.gpu_global_rank, self.gpu_world_size) if expert_buffer_shard and self.gpu_world_size > 1 else None,
+                shard=(
+                    (self.gpu_global_rank, self.gpu_world_size)
+                    if expert_buffer_shard and self.gpu_world_size > 1
+                    else None
+                ),
             )
             self.num_expert = int(round(expert_ratio * rb._sample_batch_size))
             print(
@@ -117,8 +133,11 @@ class FlashSACDemo(FlashSAC):
                 f" expert buffer {expert_buffer_path}: {self.expert_buffer.size} transitions,"
                 f" success {self.expert_buffer.metadata.get('success_rate')}, {self.num_expert}/"
                 f"{rb._sample_batch_size} per mini-batch"
-                + (f" -> {self.expert_ratio_final} over iterations {expert_anneal_start}-{expert_anneal_end}"
-                   if self.expert_ratio_final != expert_ratio else "")
+                + (
+                    f" -> {self.expert_ratio_final} over iterations {expert_anneal_start}-{expert_anneal_end}"
+                    if self.expert_ratio_final != expert_ratio
+                    else ""
+                )
             )
 
     def current_expert_ratio(self) -> float:
@@ -126,10 +145,16 @@ class FlashSACDemo(FlashSAC):
         counted in update steps (restored on resume)."""
         it = self.update_step / (self.num_learning_epochs * self.num_mini_batches)
         span = self.expert_anneal_end - self.expert_anneal_start
-        frac = float(it >= self.expert_anneal_end) if span == 0 else min(max((it - self.expert_anneal_start) / span, 0.0), 1.0)
+        frac = (
+            float(it >= self.expert_anneal_end)
+            if span == 0
+            else min(max((it - self.expert_anneal_start) / span, 0.0), 1.0)
+        )
         return self.expert_ratio + (self.expert_ratio_final - self.expert_ratio) * frac
 
-    def set_expert_envs(self, policy, env_ids: torch.Tensor, action_scale: torch.Tensor, action_bias: torch.Tensor) -> None:
+    def set_expert_envs(
+        self, policy, env_ids: torch.Tensor, action_scale: torch.Tensor, action_bias: torch.Tensor
+    ) -> None:
         """``policy`` (env-unit actions from the ``expert_obs_group`` obs) drives ``env_ids`` from now on."""
         self.expert_policy = policy
         self.expert_env_ids = env_ids.to(self.device, torch.long)

@@ -13,11 +13,9 @@ The network classes are copied from yandaboa/UWLab-patrick-private (branch diver
 from __future__ import annotations
 
 import math
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-
 
 # hasteacher/state_bc_dart/fullcov's env action bounds (its run config ``env.action_bounds``)
 HASTEACHER_ACTION_BOUNDS = (20.0, 30.0, 50.0, 20.0, 20.0, 20.0, 15.0)
@@ -46,8 +44,16 @@ class UnitBatchNorm(nn.Module):
         self.momentum, self.eps = momentum, eps
 
     def forward(self, x, training: bool):
-        return F.batch_norm(x, self.running_mean, self.running_var, self.weight, self.bias, training=training,
-                            momentum=self.momentum, eps=self.eps)
+        return F.batch_norm(
+            x,
+            self.running_mean,
+            self.running_var,
+            self.weight,
+            self.bias,
+            training=training,
+            momentum=self.momentum,
+            eps=self.eps,
+        )
 
 
 class RunningInputNorm(UnitBatchNorm):
@@ -98,8 +104,16 @@ class FlashSACBlock(nn.Module):
 class FullCovPolicyHead(nn.Module):
     """``FullCovNormalTanhPolicy``: L = diag(std) (I + off_diag_scale * strict lower), Sigma = L L^T."""
 
-    def __init__(self, hidden_dim, action_dim, log_std_min=-10.0, log_std_max=2.0, squash="tanh",
-                 erf_scale=1.0 / math.sqrt(2.0), off_diag_scale=0.3):
+    def __init__(
+        self,
+        hidden_dim,
+        action_dim,
+        log_std_min=-10.0,
+        log_std_max=2.0,
+        squash="tanh",
+        erf_scale=1.0 / math.sqrt(2.0),
+        off_diag_scale=0.3,
+    ):
         super().__init__()
         self.mean_w, self.mean_bias = UnitLinear(hidden_dim, action_dim), nn.Parameter(torch.zeros(action_dim))
         self.std_w, self.std_bias = UnitLinear(hidden_dim, action_dim), nn.Parameter(torch.zeros(action_dim))
@@ -110,7 +124,12 @@ class FullCovPolicyHead(nn.Module):
         scatter[torch.arange(num_off), rows * action_dim + cols] = 1.0
         self.register_buffer("strict_lower_map", scatter)
         self.log_std_min, self.log_std_max = log_std_min, log_std_max
-        self.squash_type, self.erf_scale, self.off_diag_scale, self.action_dim = squash, erf_scale, off_diag_scale, action_dim
+        self.squash_type, self.erf_scale, self.off_diag_scale, self.action_dim = (
+            squash,
+            erf_scale,
+            off_diag_scale,
+            action_dim,
+        )
 
     def mean_and_scale_tril(self, x):
         mean = F.linear(x, self.mean_w.w.weight, self.mean_bias)
@@ -122,8 +141,21 @@ class FullCovPolicyHead(nn.Module):
 
 
 class FlashSACBCActor(nn.Module):
-    def __init__(self, num_blocks, input_dim, hidden_dim, action_dim, log_std_min, log_std_max, block_type="flashsac",
-                 swiglu_alpha_init=0.1, squash="tanh", erf_scale=1.0 / math.sqrt(2.0), input_norm="batch", full_cov=False):
+    def __init__(
+        self,
+        num_blocks,
+        input_dim,
+        hidden_dim,
+        action_dim,
+        log_std_min,
+        log_std_max,
+        block_type="flashsac",
+        swiglu_alpha_init=0.1,
+        squash="tanh",
+        erf_scale=1.0 / math.sqrt(2.0),
+        input_norm="batch",
+        full_cov=False,
+    ):
         super().__init__()
         assert block_type == "flashsac" and full_cov, "only the flashsac-block full-covariance teacher is ported"
         self.embedder = FlashSACEmbedder(input_dim, hidden_dim, input_norm)
@@ -143,14 +175,18 @@ def is_flashsac_bc_checkpoint(path: str) -> bool:
         ckpt = torch.load(path, map_location="cpu", weights_only=False)
     except Exception:
         return False
-    return isinstance(ckpt, dict) and set(ckpt) == {"kwargs", "state_dict"} and "embedder.w.w.weight" in ckpt["state_dict"]
+    return (
+        isinstance(ckpt, dict) and set(ckpt) == {"kwargs", "state_dict"} and "embedder.w.w.weight" in ckpt["state_dict"]
+    )
 
 
 class FlashSACBCTeacher:
     """Expert-policy interface of ``DemoMixing`` / ``FlashSACRGB``: ``__call__(obs) -> env-unit deterministic action``
     and ``teacher_u(obs, scale, bias, floor) -> [mean_u | std_u]`` (the BC target in the student's pre-tanh space)."""
 
-    def __init__(self, path: str, obs_group: str, device: str, action_bounds=HASTEACHER_ACTION_BOUNDS, num_samples: int = 64):
+    def __init__(
+        self, path: str, obs_group: str, device: str, action_bounds=HASTEACHER_ACTION_BOUNDS, num_samples: int = 64
+    ):
         ckpt = torch.load(path, map_location="cpu", weights_only=False)
         self.net = FlashSACBCActor(**ckpt["kwargs"]).to(device).eval().requires_grad_(False)
         self.net.load_state_dict(ckpt["state_dict"], strict=True)
@@ -161,13 +197,22 @@ class FlashSACBCTeacher:
 
     def _obs(self, obs) -> torch.Tensor:
         x = obs[self.obs_group] if not isinstance(obs, torch.Tensor) else obs
-        assert x.shape[-1] == self.input_dim, f"teacher expects {self.input_dim}-d '{self.obs_group}', got {tuple(x.shape)}"
+        assert (
+            x.shape[-1] == self.input_dim
+        ), f"teacher expects {self.input_dim}-d '{self.obs_group}', got {tuple(x.shape)}"
         x = x.float()
         if not getattr(self, "_z_logged", False) and x.shape[0] >= 16:
             self._z_logged = True
             norm = self.net.embedder.norm
             z = ((x - norm.running_mean) * torch.rsqrt(norm.running_var + norm.eps)).abs()
-            blocks = {"peg_in_hole": 120, "prev_actions": 35, "joint_pos": 60, "ee_pose": 30, "peg_in_wrist": 120, "hole_in_wrist": 30}
+            blocks = {
+                "peg_in_hole": 120,
+                "prev_actions": 35,
+                "joint_pos": 60,
+                "ee_pose": 30,
+                "peg_in_wrist": 120,
+                "hole_in_wrist": 30,
+            }
             out, i = [], 0
             for name, n in blocks.items():
                 out.append(f"{name} mean|z| {float(z[:, i:i + n].mean()):.2f} max {float(z[:, i:i + n].max()):.1f}")

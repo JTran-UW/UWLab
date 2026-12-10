@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import math
-
 import torch
 import torch.distributed as dist
 
@@ -102,7 +101,11 @@ class SuccessGuidedSampler:
         self.device = torch.device(device)
         self.outcomes = torch.zeros(num_states, history, dtype=torch.bool, device=self.device)
         self.count = torch.zeros(num_states, dtype=torch.long, device=self.device)
-        base = torch.ones(num_states, device=self.device) if base_weights is None else base_weights.to(self.device, torch.float32)
+        base = (
+            torch.ones(num_states, device=self.device)
+            if base_weights is None
+            else base_weights.to(self.device, torch.float32)
+        )
         self.log_base = torch.log(base / base.sum())
 
     def success_rate(self) -> torch.Tensor:

@@ -1,9 +1,13 @@
+# Copyright (c) 2024-2026, The UW Lab Project Developers. (https://github.com/uw-lab/UWLab/blob/main/CONTRIBUTORS.md).
+# All Rights Reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
 # SPDX-License-Identifier: BSD-3-Clause
 """Precompute diffuse irradiance and GGX-filtered HDRI for stable real-time IBL."""
 
-from functools import lru_cache
-
 import numpy as np
+from functools import lru_cache
 
 from .types import IBL_ROUGHNESS_LEVELS
 
@@ -17,18 +21,14 @@ def _directions(width: int, height: int) -> np.ndarray:
     phi = 2.0 * np.pi * (u[None, :] - 0.5)
     theta = np.pi * v[:, None]
     return np.stack(
-        np.broadcast_arrays(
-            np.sin(theta) * np.cos(phi), np.sin(theta) * np.sin(phi), np.cos(theta)
-        ),
+        np.broadcast_arrays(np.sin(theta) * np.cos(phi), np.sin(theta) * np.sin(phi), np.cos(theta)),
         axis=-1,
     )
 
 
 def _sample_latlong(pixels: np.ndarray, directions: np.ndarray) -> np.ndarray:
     height, width = pixels.shape[:2]
-    direction = directions / np.maximum(
-        np.linalg.norm(directions, axis=-1, keepdims=True), 1.0e-12
-    )
+    direction = directions / np.maximum(np.linalg.norm(directions, axis=-1, keepdims=True), 1.0e-12)
     u = np.arctan2(direction[..., 1], direction[..., 0]) / (2.0 * np.pi) + 0.5
     v = np.arccos(np.clip(direction[..., 2], -1.0, 1.0)) / np.pi
     x = u * width - 0.5
@@ -68,24 +68,18 @@ def _hammersley(count: int) -> np.ndarray:
     bits = (((bits & 0x33333333) << 2) | ((bits & 0xCCCCCCCC) >> 2)) & 0xFFFFFFFF
     bits = (((bits & 0x0F0F0F0F) << 4) | ((bits & 0xF0F0F0F0) >> 4)) & 0xFFFFFFFF
     bits = (((bits & 0x00FF00FF) << 8) | ((bits & 0xFF00FF00) >> 8)) & 0xFFFFFFFF
-    return np.stack(
-        ((indices + 0.5) / count, bits.astype(np.float64) / 2.0**32), axis=-1
-    )
+    return np.stack(((indices + 0.5) / count, bits.astype(np.float64) / 2.0**32), axis=-1)
 
 
 def _ggx_half_vectors(roughness: float, samples: np.ndarray) -> np.ndarray:
     alpha = max(roughness * roughness, 0.0025)
     phi = 2.0 * np.pi * samples[:, 0]
-    cosine = np.sqrt(
-        (1.0 - samples[:, 1]) / (1.0 + (alpha * alpha - 1.0) * samples[:, 1])
-    )
+    cosine = np.sqrt((1.0 - samples[:, 1]) / (1.0 + (alpha * alpha - 1.0) * samples[:, 1]))
     sine = np.sqrt(np.maximum(1.0 - cosine * cosine, 0.0))
     return np.stack((sine * np.cos(phi), sine * np.sin(phi), cosine), axis=-1)
 
 
-def precompute_ibl(
-    pixels: np.ndarray, samples: int = 256
-) -> tuple[np.ndarray, list[np.ndarray]]:
+def precompute_ibl(pixels: np.ndarray, samples: int = 256) -> tuple[np.ndarray, list[np.ndarray]]:
     """Return a cosine-convolved diffuse map and GGX reflection maps, all linear RGB."""
     rgb = np.asarray(pixels[..., :3], dtype=np.float64)
     height, width = rgb.shape[:2]
@@ -93,13 +87,9 @@ def precompute_ibl(
     solid_angle = (2.0 * np.pi / width) * (np.pi / height)
     solid_angle *= np.sin(np.pi * (np.arange(height) + 0.5) / height)[:, None]
     coefficients = np.einsum("hwc,hwb,hw->bc", rgb, _sh_basis(source_dirs), solid_angle)
-    coefficients *= np.array([np.pi, *([2.0 * np.pi / 3.0] * 3), *([np.pi / 4.0] * 5)])[
-        :, None
-    ]
+    coefficients *= np.array([np.pi, *([2.0 * np.pi / 3.0] * 3), *([np.pi / 4.0] * 5)])[:, None]
     normals = _directions(IBL_WIDTH, IBL_HEIGHT)
-    irradiance = np.maximum(
-        np.einsum("hwb,bc->hwc", _sh_basis(normals), coefficients), 0.0
-    )
+    irradiance = np.maximum(np.einsum("hwb,bc->hwc", _sh_basis(normals), coefficients), 0.0)
 
     dirs = normals.reshape(-1, 3)
     axis = np.tile(np.array([0.0, 0.0, 1.0]), (len(dirs), 1))
@@ -122,8 +112,7 @@ def precompute_ibl(
             cosine = np.maximum(np.sum(dirs[start:stop, None] * light, axis=-1), 0.0)
             radiance = _sample_latlong(rgb, light)
             filtered[start:stop] = (
-                np.sum(radiance * cosine[..., None], axis=1)
-                / np.maximum(cosine.sum(axis=1)[:, None], 1.0e-8)
+                np.sum(radiance * cosine[..., None], axis=1) / np.maximum(cosine.sum(axis=1)[:, None], 1.0e-8)
             ).astype(np.float32)
         maps.append(filtered.reshape(IBL_HEIGHT, IBL_WIDTH, 3))
     return irradiance.astype(np.float32), maps
@@ -146,15 +135,9 @@ def precompute_brdf_lut(size: int = 64, samples: int = 256) -> np.ndarray:
             light = 2.0 * vh[:, None] * half - view
             nl = np.maximum(light[:, 2], 0.0)
             gv = 2.0 * nv / (nv + np.sqrt(alpha2 + (1.0 - alpha2) * nv * nv))
-            gl = (
-                2.0
-                * nl
-                / np.maximum(nl + np.sqrt(alpha2 + (1.0 - alpha2) * nl * nl), 1.0e-8)
-            )
+            gl = 2.0 * nl / np.maximum(nl + np.sqrt(alpha2 + (1.0 - alpha2) * nl * nl), 1.0e-8)
             visibility = gv * gl * vh / np.maximum(nh * nv, 1.0e-8)
             fresnel = (1.0 - vh) ** 5
-            result[row, col, 0] = np.mean(
-                np.where(nl > 0.0, (1.0 - fresnel) * visibility, 0.0)
-            )
+            result[row, col, 0] = np.mean(np.where(nl > 0.0, (1.0 - fresnel) * visibility, 0.0))
             result[row, col, 1] = np.mean(np.where(nl > 0.0, fresnel * visibility, 0.0))
     return result

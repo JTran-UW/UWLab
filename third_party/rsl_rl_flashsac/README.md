@@ -88,7 +88,7 @@ Pose reaching on a Franka Research 3 (`Isaac-Reach-Franka-v0`): the stock Isaac 
 
 ## Benchmark
 
-This implementation reproduces the official FlashSAC IsaacLab benchmark: 12 tasks (velocity locomotion, dexterous in-hand reposing, Franka manipulation) trained for 50M environment steps at 1024 parallel environments, using the single hyperparameter set shared across all tasks from the paper. 
+This implementation reproduces the official FlashSAC IsaacLab benchmark: 12 tasks (velocity locomotion, dexterous in-hand reposing, Franka manipulation) trained for 50M environment steps at 1024 parallel environments, using the single hyperparameter set shared across all tasks from the paper.
 
 <table>
   <tr>
@@ -189,7 +189,7 @@ This implementation builds on the following codebases:
 
 - [rsl_rl](https://github.com/leggedrobotics/rsl_rl)
 - [rsl_rl_sac](https://github.com/leggedrobotics/rsl_rl_sac)
-- [UniLeg](https://unirospkg.github.io/) 
+- [UniLeg](https://unirospkg.github.io/)
 
 ## License
 
