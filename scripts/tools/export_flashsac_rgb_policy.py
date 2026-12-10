@@ -20,6 +20,8 @@ parser.add_argument("--num_envs", type=int, default=16)
 parser.add_argument("--steps", type=int, default=160)
 parser.add_argument("--save_envs", type=int, default=4, help="Envs whose obs/actions go into parity_rollout.npz.")
 parser.add_argument("--use_ema", action="store_true", help="Export the checkpoint's EMA policy instead of the live one.")
+parser.add_argument("--with_critic", action="store_true", help="Also export pick_ts.pt: candidates + min-critic Q for best-of-N acting.")
+parser.add_argument("--pick_k", type=int, default=16)
 parser.add_argument("--seed", type=int, default=1)
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
@@ -87,6 +89,26 @@ class ExportedPolicy(nn.Module):
         x = self.front_end(image) if self.front_end is not None else image.float()
         mean, _ = self.actor.get_mean_and_std(self.encoder(x, state.float()), training=False)
         return torch.tanh(mean) * self.actor.action_scale + self.actor.action_bias
+
+
+class ExportedPick(nn.Module):
+    """(image, state, noise (K, A)) -> (candidates in env units (K, A), Q = min over critic heads (K,), deterministic action (1, A)).
+    Candidates are tanh(mean + std * noise) of the actor (its own encoder); Q is the critic on the critic encoder's features."""
+
+    def __init__(self, actor_encoder: nn.Module, encoder: nn.Module, actor: nn.Module, critic: nn.Module,
+                 front_end: nn.Module | None = None):
+        super().__init__()
+        self.actor_encoder, self.encoder, self.actor, self.critic, self.front_end = actor_encoder, encoder, actor, critic, front_end
+
+    def forward(self, image: torch.Tensor, state: torch.Tensor, noise: torch.Tensor):
+        x = self.front_end(image) if self.front_end is not None else image.float()
+        s = state.float()
+        mean, std = self.actor.get_mean_and_std(self.actor_encoder(x, s), training=False)
+        cand = torch.tanh(mean + std * noise)
+        fc = self.encoder(x, s).expand(noise.shape[0], -1)
+        q = self.critic.evaluate(fc, cand, training=False)[0].min(0).values
+        scale, bias = self.actor.action_scale, self.actor.action_bias
+        return cand * scale + bias, q, torch.tanh(mean) * scale + bias
 
 
 def _plain(m: nn.Module) -> nn.Module:
@@ -182,6 +204,28 @@ def main(env_cfg, agent_cfg):
     ts_path = os.path.join(args_cli.out_dir, "policy_ts.pt")
     traced.save(ts_path)
     reload = torch.jit.load(ts_path)
+    pick_err = None
+    if args_cli.with_critic:
+        pick = ExportedPick(_plain(alg.policy_encoder), _plain(alg.encoder), _plain(alg.actor), _plain(alg.critic),
+                            front).cpu().eval()
+        pick = copy.deepcopy(pick)
+        g = torch.Generator().manual_seed(0)
+        noise = torch.randn(args_cli.pick_k, rec["action_env"].shape[-1], generator=g)
+        x0 = (torch.from_numpy(rec["image"][0, :1]), torch.from_numpy(rec["state"][0, :1]), noise)
+        pick_ts = torch.jit.freeze(torch.jit.trace(pick, x0, check_trace=False).eval())
+        pick_path = os.path.join(args_cli.out_dir, "pick_ts.pt")
+        pick_ts.save(pick_path)
+        pick_re = torch.jit.load(pick_path)
+        errs = []
+        with torch.no_grad():
+            for t in range(0, rec["image"].shape[0], 8):
+                xi = (torch.from_numpy(rec["image"][t, :1]), torch.from_numpy(rec["state"][t, :1]), noise)
+                a, q, m = pick(*xi)
+                a2, q2, m2 = pick_re(*xi)
+                errs.append(max(float((a - a2).abs().max()), float((q - q2).abs().max()), float((m - m2).abs().max())))
+                assert float((m2[0] - torch.from_numpy(rec["action_env"][t, 0])).abs().max()) < 0.1
+        pick_err = max(errs)
+        print(f"[export] {pick_path}: K={args_cli.pick_k}, parity max |TorchScript - original| = {pick_err:.2e}", flush=True)
     T = rec["image"].shape[0]
     with torch.no_grad():
         out = reload(torch.from_numpy(rec["image"].reshape(T * n, *rec["image"].shape[2:])),
@@ -253,7 +297,11 @@ def main(env_cfg, agent_cfg):
         "robot_joint_names": list(base.scene["robot"].joint_names),
         "parity": {"steps": T, "envs": n, "max_abs_err_torchscript_cpu_vs_original": err,
                    "max_abs_err_torchscript_cpu_vs_env_tokens_bf16": err_env,
-                   "mean_reward": float(rec["reward"].mean()), "dones": int(rec["done"].sum())},
+                   "mean_reward": float(rec["reward"].mean()), "dones": int(rec["done"].sum()),
+                   "pick_max_abs_err": pick_err},
+        "pick": ({"file": "pick_ts.pt", "k": args_cli.pick_k, "q": "min over critic heads (expected value)",
+                  "inputs": "image, state, noise (K, A) standard normal", "outputs": "candidates env units (K, A), q (K,), mean action (1, A)"}
+                 if args_cli.with_critic else None),
     }
     with open(os.path.join(args_cli.out_dir, "spec.json"), "w") as f:
         json.dump(spec, f, indent=2)

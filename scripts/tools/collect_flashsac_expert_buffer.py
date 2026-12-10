@@ -27,6 +27,9 @@ parser.add_argument("--eval_only", action="store_true", help="Only report succes
 parser.add_argument("--num_episodes", type=int, default=4096, help="Episodes to finish with --eval_only.")
 parser.add_argument("--output", type=str, default=None, help="Output .pt (required unless --eval_only).")
 parser.add_argument("--seed", type=int, default=0)
+parser.add_argument("--flashsac_checkpoint", type=str, default=None,
+                    help="Act with this FlashSAC(-RGB) checkpoint's actor instead of --checkpoint: one plain Gaussian sample "
+                         "tanh(mean + std * eps) per step on its own actor encoder (own-policy prior data).")
 parser.add_argument("--buffer_device", type=str, default=None, help="Buffer storage device (default: env device).")
 AppLauncher.add_app_launcher_args(parser)
 # Isaac Lab 3.0 reads ``enable_cameras`` from the launcher args but no longer registers the flag
@@ -68,8 +71,27 @@ def main(env_cfg, fs_cfg):
     base_env = env.unwrapped
     dev = base_env.device
 
+    fs_alg = None
+    if args.flashsac_checkpoint:
+        from rsl_rl_flashsac.runners import OffPolicyRunner as FlashSACRunner
+
+        run_cfg = fs_cfg.copy() if hasattr(fs_cfg, "copy") else fs_cfg
+        run_cfg.algorithm.expert_buffer_path = ""
+        run_cfg.algorithm.replay_buffer_size = 4 * args.num_envs
+        run_cfg.algorithm.buffer_min_length = args.num_envs
+        fs_runner = FlashSACRunner(env, run_cfg.to_dict(), log_dir=None, device=dev)
+        fs_runner.load(args.flashsac_checkpoint, map_location=dev)
+        fs_alg = fs_runner.alg
+        print(f"[collect] acting with FlashSAC checkpoint {args.flashsac_checkpoint} (plain actor samples)", flush=True)
+
+        def policy(o):
+            feat = fs_alg._encode(o, fs_alg.policy_encoder)
+            mean, std = fs_alg.actor.get_mean_and_std(feat, training=False)
+            return torch.tanh(mean + std * torch.randn_like(mean)) * env.action_scale
     expert_cfg = load_cfg_from_registry(args.task, args.expert_agent)
-    if expert_cfg.class_name == "OffPolicyRunner":
+    if fs_alg is not None:
+        pass
+    elif expert_cfg.class_name == "OffPolicyRunner":
         # rsl_rl SAC is not in the pinned rsl_rl (uw-v5.4.2); it needs the off-policy branch
         from rsl_rl.runners import OffPolicyRunner
 
@@ -81,7 +103,8 @@ def main(env_cfg, fs_cfg):
         expert_cfg = handle_deprecated_rsl_rl_cfg(expert_cfg, metadata.version("rsl-rl-lib"))
         runner = OnPolicyRunner(env, expert_cfg.to_dict(), log_dir=None, device=dev)
         runner.load(args.checkpoint)
-    policy = runner.get_inference_policy(device=dev)
+    if fs_alg is None:
+        policy = runner.get_inference_policy(device=dev)
     # experts act in env units; FlashSAC stores policy actions, which the wrapper applies as clamp(a, -1, 1) * scale
     action_scale = env.action_scale
     cmd = base_env.command_manager.get_term("task_command") if "task_command" in base_env.command_manager.active_terms else None
@@ -180,7 +203,8 @@ def main(env_cfg, fs_cfg):
         data = torch.load(args.output, weights_only=False, mmap=True)  # mmap: no second in-RAM copy of the buffer
         data["metadata"] = {
             "task": args.task,
-            "checkpoint": os.path.abspath(args.checkpoint),
+            "checkpoint": os.path.abspath(args.flashsac_checkpoint or args.checkpoint),
+            "policy": "flashsac plain sample" if args.flashsac_checkpoint else "rsl_rl expert",
             "n_step": fs_cfg.algorithm.n_steps,
             "gamma": fs_cfg.algorithm.gamma,
             "obs_groups": buffer._store_groups,

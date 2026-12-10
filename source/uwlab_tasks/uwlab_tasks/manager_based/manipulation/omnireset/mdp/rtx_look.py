@@ -13,6 +13,7 @@ metallic and specular level.
 from __future__ import annotations
 
 import re
+import os
 import torch
 from typing import TYPE_CHECKING
 
@@ -195,15 +196,30 @@ class RandomizeRtxLook(ManagerTermBase):
             return
         device = env.device
 
+        # UWLAB_LOOK_SEEDS="a,b,..": env e always gets the look of seed[e % N] (fixed looks; pair with no interval redraw)
+        seeds = [int(x) for x in os.environ.get("UWLAB_LOOK_SEEDS", "").split(",") if x]
+        if seeds:
+            row_seed = torch.tensor(seeds, device=device)[ids % len(seeds)]
+            uniq, inverse = torch.unique(row_seed, return_inverse=True)
+            gens = [torch.Generator(device=device).manual_seed(int(u)) for u in uniq]
+
+        def draw(fn, n_rows, *tail, **kw):
+            if not seeds:
+                return fn(n_rows, *tail, device=device, **kw) if fn is not torch.randint else fn(kw.pop("low"), kw.pop("high"), (n_rows, *tail), device=device, **kw)
+            if fn is torch.randint:
+                lo_, hi_ = kw.pop("low"), kw.pop("high")
+                return torch.cat([fn(lo_, hi_, (1, *tail), device=device, generator=g, **kw) for g in gens])[inverse]
+            return torch.cat([fn(1, *tail, device=device, generator=g, **kw) for g in gens])[inverse]
+
         def uniform(bounds, *shape):
             lo, hi = (torch.as_tensor(b, dtype=torch.float32, device=device) for b in bounds)
-            return lo + (hi - lo) * torch.rand(*shape, device=device)
+            return lo + (hi - lo) * draw(torch.rand, *shape)
 
         if randomize:
-            maps = torch.randint(1, self.sky_count, (n,), device=device, dtype=torch.int32)
+            maps = draw(torch.randint, n, low=1, high=self.sky_count, dtype=torch.int32)
             intensity, rotation = uniform(sky_intensity_range, n), uniform(sky_rotation_range, n)
             # OmniReset's randomize_hdri: a uniformly random 3D orientation of the sky dome (not only its yaw)
-            orientation = torch.nn.functional.normalize(torch.randn(n, 4, device=device), dim=1) if sky_random_orientation else None
+            orientation = torch.nn.functional.normalize(draw(torch.randn, n, 4), dim=1) if sky_random_orientation else None
         else:
             maps = torch.zeros(n, device=device, dtype=torch.int32)
             intensity = torch.full((n,), float(sky_intensity_range[0]), device=device)
@@ -219,17 +235,21 @@ class RandomizeRtxLook(ManagerTermBase):
             return
         if self.shapes is None:
             self._bind(env, surfaces, diffuse_tint_range)
+            if seeds:  # the untextured-surface tints too: one draw per seed
+                tg = [torch.Generator(device=device).manual_seed(int(u) + 100003) for u in uniq]
+                lo_t, hi_t = (torch.as_tensor(v, dtype=torch.float32, device=device) for v in diffuse_tint_range)
+                self.tints[ids] = (lo_t + (hi_t - lo_t) * torch.cat([torch.rand(1, self.tints.shape[1], 3, device=device, generator=g) for g in tg]))[inverse]
         model = NewtonManager.get_model()
         colors = wp.to_torch(model.shape_color)
         for k, (name, shapes) in enumerate(zip(surfaces, self.shapes)):
             count = shapes.shape[1]
             rough, metal = surface_ranges.get(name, (roughness_range, metallic_range))
-            textured = torch.rand(n, device=device) < texture_prob
+            textured = draw(torch.rand, n) < texture_prob
             tint = torch.where(textured[:, None], uniform(diffuse_tint_range, n, 3), self.tints[ids, k])
             self.tints[ids, k] = tint
             albedo = torch.where(textured[:, None], tint, uniform(color_range, n, 3) * tint)
             scale = uniform(texture_scale_range, n)
-            pick = torch.rand(n, device=device)
+            pick = draw(torch.rand, n)
             flat = shapes[ids].reshape(-1)
             colors[flat] = _linear_to_srgb(albedo).repeat_interleave(count, dim=0)
             repeat = lambda v: v.repeat_interleave(count).contiguous()

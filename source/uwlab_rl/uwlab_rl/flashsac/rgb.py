@@ -491,6 +491,13 @@ class FlashSACRGB(FlashSACDemo):
         expert_bc_gate_start: int = 0,
         critic_pick_every: int = 0,
         critic_pick_n: int = 16,
+        critic_pick_temp: float = 0.0,
+        critic_pick_fresh: bool = False,
+        critic_pick_frozen_steps: int = 0,
+        target_pick_n: int = 0,
+        target_pick_temp: float = 1.0,
+        backup_pick: bool = False,
+        backup_src_target: bool = False,
         actor_q_encoder: bool = False,
         expert_bc_loss: str = "mse",
         expert_bc_sigma_weight: float = 1.0,
@@ -498,6 +505,19 @@ class FlashSACRGB(FlashSACDemo):
         actor_freeze_bn_stats: bool = False,
         actor_critic_norm: str = "batch",
         actor_encoder: str = "shared",
+        actor_learning_rate: float = -1.0,
+        temperature_learning_rate: float = -1.0,
+        num_eval_envs: int = 0,
+        actor_bn: str = "update",
+        critic_bn: str = "update",
+        awac_ref_period: int = 0,
+        critic_backup: str = "learned",
+        critic_backup_reduce: str = "min",
+        backup_mix_w0: float = 1.0,
+        backup_mix_w_end: float = 0.0,
+        backup_mix_anneal_updates: int = 0,
+        backup_mix_guard_margin: float = 0.0,
+        actor_delay_updates: int = 0,
         expert_bc_std_floor: tuple = (0.05, 0.03, 0.035, 0.06, 0.05, 0.035, 0.33),
         critic_entropy_backup: bool = True,
         expert_bc_weight_final: float = -1.0,
@@ -533,6 +553,34 @@ class FlashSACRGB(FlashSACDemo):
         self.token_input = encoder_type in ("map", "dino_tail")
         assert not (self.token_input and image_aug), "map encoder: augment images in the env, before the frozen encoder"
         super().__init__(*args, **kwargs)
+        # -- ported from UWLab-real-world-rl (1-env finetune recipe) --
+        self.num_eval_envs = num_eval_envs  # the last K envs act deterministically and are never stored
+        # actor_bn / critic_bn = "frozen": BatchNorm always uses its running statistics and never updates them.
+        # With actor_critic_norm=layer there is no BatchNorm (no running statistics): both are no-ops.
+        assert actor_bn in ("update", "frozen"), actor_bn
+        assert critic_bn in ("update", "frozen"), critic_bn
+        self.actor_bn, self.critic_bn = actor_bn, critic_bn
+        self._frozen_bn_layers = 0
+        if actor_bn == "frozen":
+            for m in self.actor.modules():
+                if isinstance(m, UnitBatchNorm):
+                    m.frozen_stats = True
+                    self._frozen_bn_layers += 1
+        if critic_bn == "frozen":
+            for m in self.critic.modules():  # online + target critic
+                if isinstance(m, EnsembleUnitBatchNorm):
+                    m.frozen_stats = True
+                    self._frozen_bn_layers += 1
+        # per-network peak LRs on the shared warmup-cosine shape (negative = learning_rate_peak)
+        assert actor_lr_scale == 1.0 or actor_learning_rate < 0.0, "use actor_lr_scale or actor_learning_rate, not both"
+        peak = self.critic_optimizer.param_groups[0]["initial_lr"]
+        for lr, optimizer, scheduler in (
+            (actor_learning_rate, self.actor_optimizer, self.actor_scheduler),
+            (temperature_learning_rate, self.temperature_optimizer, self.temperature_scheduler),
+        ):
+            if lr >= 0.0:
+                self._rescale_lr(optimizer, scheduler, lr / peak)
+        self._requested_lrs = {"actor": actor_learning_rate, "temperature": temperature_learning_rate}
         self.encoder = encoder.to(self.device)
         self.target_encoder = copy.deepcopy(self.encoder).requires_grad_(False)
         self.image_group, self.state_group = image_group, state_group
@@ -543,6 +591,13 @@ class FlashSACRGB(FlashSACDemo):
         self.bc_gate_zero = float(expert_bc_gate_zero)
         self.bc_gate_start = int(expert_bc_gate_start)
         self.critic_pick_every, self.critic_pick_n, self._pick_ids = int(critic_pick_every), int(critic_pick_n), None
+        # pick-based acting / targets (Yanda's critawac recipe): softmax over per-state standardized Q at a temperature
+        self.critic_pick_temp, self.critic_pick_fresh = float(critic_pick_temp), bool(critic_pick_fresh)
+        self.critic_pick_frozen_steps, self._env_steps = int(critic_pick_frozen_steps), 0
+        self.target_pick_n, self.target_pick_temp = int(target_pick_n), float(target_pick_temp)
+        self.backup_pick, self.backup_src_target = bool(backup_pick), bool(backup_src_target)
+        self._target_cand = None
+        assert not self.backup_pick or self.target_pick_n > 0, "backup_pick re-scores the target pick's candidates: set target_pick_n"
         self._holdout_arms = self._store_ids = None
         assert expert_bc_loss in ("mse", "weighted_l2", "weighted_mse"), expert_bc_loss
         self.expert_bc_loss, self._bc_std_floor = expert_bc_loss, torch.tensor(list(expert_bc_std_floor), dtype=torch.float32)
@@ -612,6 +667,7 @@ class FlashSACRGB(FlashSACDemo):
         self._aux_actor_loss_sum, self._aux_stats_ready = 0.0, False
         # EMA copy of the policy (actor + encoder, incl. BatchNorm stats), updated after every gradient update
         self.policy_ema = policy_ema
+        actor_encoder = "trained" if actor_encoder == "actor" else actor_encoder  # UWLab-real-world-rl name
         assert actor_encoder in ("shared", "frozen", "trained"), actor_encoder
         self.actor_encoder_mode = actor_encoder
         self.actor_encoder = None
@@ -633,6 +689,25 @@ class FlashSACRGB(FlashSACDemo):
         if self.explorer_env_every > 0:
             self.explorer = copy.deepcopy(self.actor)
             self.explorer_optimizer = torch.optim.Adam(self.explorer.parameters(), lr=self.actor_optimizer.param_groups[0]["lr"])
+        # reference-policy AWAC: advantages Q^{pi_ref} - V^{pi_ref}; pi_ref (a frozen actor copy refreshed every
+        # awac_ref_period updates) is also the critic's bootstrap policy
+        self.awac_ref_period = awac_ref_period
+        self._ref_actor = self._ref_encoder = None
+        self._ref_ready = False
+        if awac_ref_period > 0:
+            assert self.actor_update in ("awac", "best_of_n", "softq") and actor_encoder == "frozen", \
+                "awac_ref_period: awac / best_of_n / softq + a separate frozen actor encoder (the trained-encoder actor update is the peer's own path)"
+            self._ref_actor = copy.deepcopy(self.actor).requires_grad_(False)
+            self.awac_baseline_actor = self._ref_actor
+        # frozen-source critic backup (UWLab-real-world-rl): mix the TD target with the first-update checkpoint's
+        assert critic_backup in ("learned", "mix"), f"unknown critic_backup {critic_backup!r}"
+        assert critic_backup_reduce in ("min", "mean"), f"unknown critic_backup_reduce {critic_backup_reduce!r}"
+        self.critic_backup, self.critic_backup_reduce = critic_backup, critic_backup_reduce
+        self.backup_mix = (backup_mix_w0, backup_mix_w_end, backup_mix_anneal_updates)
+        self.backup_mix_guard_margin = backup_mix_guard_margin
+        self.actor_delay_updates = actor_delay_updates
+        self._backup_src: dict | None = None
+        self._stat_sums: dict[str, float] = {}
         self.ema_actor = self.ema_encoder = None
         if policy_ema > 0.0:
             self.ema_actor = copy.deepcopy(self.actor).requires_grad_(False)
@@ -679,6 +754,15 @@ class FlashSACRGB(FlashSACDemo):
         print(f"[replay_audit] wrote {path} (batch {k}, {steps} steps x envs {self.replay_audit_envs})", flush=True)
 
     # -- features --------------------------------------------------------------------------------------------------
+    @staticmethod
+    def _rescale_lr(optimizer: torch.optim.Optimizer, scheduler: torch.optim.lr_scheduler.LambdaLR, scale: float) -> None:
+        """Multiply an optimizer's base LR by ``scale``; its LambdaLR keeps the same lambda (lr = base_lr * lambda)."""
+        for group in optimizer.param_groups:
+            group["initial_lr"] *= scale
+            group["lr"] *= scale
+        scheduler.base_lrs = [lr * scale for lr in scheduler.base_lrs]
+        scheduler._last_lr = [group["lr"] for group in optimizer.param_groups]
+
     @property
     def policy_encoder(self) -> nn.Module:
         """The encoder the actor reads (the critic's unless ``actor_encoder`` is separate)."""
@@ -697,7 +781,7 @@ class FlashSACRGB(FlashSACDemo):
             actor_feature = feature if self.actor_encoder is None else self._encode(obs, self.actor_encoder)
         actions = super().act(self._feature_td(actor_feature))
         if self.critic_pick_every > 0:
-            actions = self._pick_by_critic(feature, actions, actor_feature)
+            actions = self._pick_by_critic(feature, actions, actor_feature, obs)
         if self.explorer_env_ids is not None:
             with torch.no_grad():
                 ids = self.explorer_env_ids
@@ -706,8 +790,10 @@ class FlashSACRGB(FlashSACDemo):
                 actions = actions.clone()
                 actions[ids] = torch.tanh(m + s * noise).to(actions.dtype)
                 self._last_actions = actions
+        self._env_steps += 1
         # the features carry no expert obs group, so the expert envs are applied here, on the raw obs
         actions = self._apply_expert_envs(obs, actions)
+        actions = self._eval_rows_deterministic(actor_feature, actions)
         self._last_obs = self._with_expert_label(obs)  # the replay buffer stores raw pixels + state
         return actions
 
@@ -750,6 +836,16 @@ class FlashSACRGB(FlashSACDemo):
         self._explorer_sums["loss"] += loss.item()
         self._explorer_sums["drift"] += drift.item()
         self._explorer_sums["n"] += 1
+    @torch.no_grad()
+    def _eval_rows_deterministic(self, feature: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
+        """Eval envs (the last num_eval_envs rows) act with tanh(mean) of the current policy."""
+        self._n_train = feature.shape[0] - self.num_eval_envs
+        if self.num_eval_envs > 0:
+            assert self._n_train >= 1, "num_eval_envs must leave at least one training env"
+            mean, _ = self.actor.get_mean_and_std(feature[self._n_train:], training=False)
+            actions = actions.clone()
+            actions[self._n_train:] = torch.tanh(mean)
+        return actions
 
     def set_holdout_arms(self, arms: torch.Tensor) -> None:
         """Eval-only envs (``arms`` >= 0: 0 plain sample, 1 best of N, 2 worst of N by the critic): never stored in replay."""
@@ -757,8 +853,18 @@ class FlashSACRGB(FlashSACDemo):
         self._holdout_arms = arms.to(self.device)
         self._store_ids = (self._holdout_arms < 0).nonzero().flatten()
 
+    @staticmethod
+    def _pick_index(q: torch.Tensor, temp: float) -> torch.Tensor:
+        """(K, B) candidate Qs -> (B,) picked index: argmax when temp == 0, else a draw from softmax(z / temp) with
+        z = Q standardized over the K candidates (unbiased std, clamped >= 1e-6), as vision_ft.best_of_n_index."""
+        if temp <= 0.0:
+            return q.argmax(0)
+        z = (q - q.mean(0, keepdim=True)) / q.std(0, keepdim=True).clamp(min=1e-6)
+        return torch.multinomial(torch.softmax(z.float().t() / temp, dim=1), 1)[:, 0]
+
     @torch.no_grad()
-    def _pick_by_critic(self, feature: torch.Tensor, actions: torch.Tensor, actor_feature: torch.Tensor | None = None) -> torch.Tensor:
+    def _pick_by_critic(self, feature: torch.Tensor, actions: torch.Tensor, actor_feature: torch.Tensor | None = None,
+                        obs: TensorDict | None = None) -> torch.Tensor:
         """Every ``critic_pick_every``-th non-expert env (1 = all) acts with the best of ``critic_pick_n`` policy samples under
         the min of the two critics; holdout envs by their arm."""
         if self._pick_ids is None:
@@ -774,12 +880,25 @@ class FlashSACRGB(FlashSACDemo):
         fa = f if actor_feature is None else actor_feature[self._pick_ids]
         mean, std = self.actor.get_mean_and_std(fa, training=False)
         # candidate 0 rides the base exploration noise; the others are redrawn only when it is (same repeat length)
-        if self._pick_noise is None or self._pick_noise.shape[:2] != (n, mean.shape[0]) or self._noise_repeat_count == 1:
+        if self.critic_pick_fresh:
             self._pick_noise = torch.randn(n, *mean.shape, device=mean.device)
-        self._pick_noise[0] = self._cached_noise[self._pick_ids]
+        else:
+            if self._pick_noise is None or self._pick_noise.shape[:2] != (n, mean.shape[0]) or self._noise_repeat_count == 1:
+                self._pick_noise = torch.randn(n, *mean.shape, device=mean.device)
+            self._pick_noise[0] = self._cached_noise[self._pick_ids]
         cand = torch.tanh(mean + std * self._pick_noise)
-        q = torch.minimum(*self.critic.evaluate(f.repeat(n, 1), cand.flatten(0, 1), training=False)[0]).view(n, -1)
-        pick = torch.where(self._pick_mode == 1, q.argmax(0), torch.where(self._pick_mode == 2, q.argmin(0), torch.zeros_like(self._pick_mode)))
+        if self._env_steps < self.critic_pick_frozen_steps:
+            # the frozen source critic (and its encoder) picks during the first critic_pick_frozen_steps env steps
+            if self._backup_src is None:
+                self.freeze_backup_source()
+            with torch.no_grad():
+                fs = self._encode(obs, self._backup_src["encoder"])[self._pick_ids]
+                qs, _ = self._backup_src["critic"](fs.repeat(n, 1), cand.flatten(0, 1), False)
+            q = torch.minimum(qs[0], qs[1]).view(n, -1)
+        else:
+            q = torch.minimum(*self.critic.evaluate(f.repeat(n, 1), cand.flatten(0, 1), training=False)[0]).view(n, -1)
+        best = self._pick_index(q, self.critic_pick_temp)
+        pick = torch.where(self._pick_mode == 1, best, torch.where(self._pick_mode == 2, q.argmin(0), torch.zeros_like(self._pick_mode)))
         actions = actions.clone()
         actions[self._pick_ids] = cand[pick, torch.arange(q.shape[1], device=q.device)].to(actions.dtype)
         self._last_actions = actions
@@ -863,6 +982,13 @@ class FlashSACRGB(FlashSACDemo):
             )
             extras = {k: v for k, v in extras.items() if k != "time_outs_obs"}
         next_obs = self._with_expert_label(next_obs)
+        if self.num_eval_envs > 0:
+            assert self._store_ids is None, "num_eval_envs and holdout arms are exclusive"
+            n = self._n_train
+            next_obs, rew, dones = next_obs[:n], rew[:n], dones[:n]
+            extras = {k: (v[:n] if k == "time_outs" else v) for k, v in extras.items()}
+            self._last_obs = self._last_obs[:n]
+            self._last_actions = self._last_actions[:n]
         if self._store_ids is not None:
             ids = self._store_ids
             next_obs, rew, dones = next_obs[ids], rew.reshape(-1)[ids], dones.reshape(-1)[ids]
@@ -874,6 +1000,8 @@ class FlashSACRGB(FlashSACDemo):
     def update(self) -> dict:
         if not self.replay_buffer.can_sample():
             return {}
+        if self.needs_source and self._backup_src is None:
+            self.freeze_backup_source()
         check_every = int(os.environ.get("FLASHSAC_RGB_RANK_CHECK", "0")) if self.is_multi_gpu else 0
         self._rgb_check_calls = getattr(self, "_rgb_check_calls", 0) + 1
         if check_every and self._rgb_check_calls == 1:
@@ -893,6 +1021,10 @@ class FlashSACRGB(FlashSACDemo):
         audit_now = (self.replay_audit_every > 0 and self.replay_audit_dir and self.gpu_global_rank == 0
                      and self._audit_calls % self.replay_audit_every == 0 and not self.token_input)
         for _ in range(num_updates):
+            with torch.no_grad():
+                if self._ref_actor is not None and (not self._ref_ready or self.update_step % self.awac_ref_period == 0):
+                    self._ref_actor.load_state_dict(self.actor.state_dict())
+                    self._ref_ready = True
             batch = self._sample_batch()
             obs = batch["observation"].to(self.device)
             next_obs = batch["next_observation"].to(self.device)
@@ -918,7 +1050,7 @@ class FlashSACRGB(FlashSACDemo):
                 with torch.no_grad():
                     actor_next_feat = self._encode(both[feat.shape[0]:], self.actor_encoder)
 
-            if self.update_step % self.actor_update_period == 0:
+            if self.update_step % self.actor_update_period == 0 and self.update_step >= self.actor_delay_updates:
                 self._bc_target = obs[BC_GROUP].float() if self._bc_weight_now > 0.0 else None
                 # separate encoder pass for the BC term (compiled backward cannot retain the critic's encoder graph)
                 if self.actor_encoder is None:
@@ -958,8 +1090,15 @@ class FlashSACRGB(FlashSACDemo):
                 self.temperature_scheduler.step()
 
             aux_target = obs[self.aux_group].float() if self.aux_group and self.aux_encoder in ("critic", "both") else None
+            backup_feats = None
+            if self._backup_src is not None:
+                with torch.no_grad():
+                    backup_feats = self._encode(both, self._backup_src["encoder"]).chunk(2, dim=0)
+                    if "actor_encoder" in self._backup_src:  # the source actor acts on its own encoder's features
+                        backup_feats = (*backup_feats, self._encode(next_obs, self._backup_src["actor_encoder"]))
             sums["critic"] += self._update_critic_rgb(
-                online_all, target_all, next_feat if actor_next_feat is None else actor_next_feat, actions, rewards, terminated, gamma_n, aux_target
+                online_all, target_all, next_feat if actor_next_feat is None else actor_next_feat, actions, rewards, terminated, gamma_n, aux_target,
+                backup_feats=backup_feats,
             ).item()
             with torch.no_grad():
                 self._ema_update()
@@ -976,6 +1115,10 @@ class FlashSACRGB(FlashSACDemo):
             "temperature": sums["temperature"] / max(num_actor_updates, 1),
             "entropy": sums["entropy"] / max(num_actor_updates, 1),
         }
+        losses.update(self.pop_actor_stats())
+        for k, v in self._stat_sums.items():
+            losses[k] = v / num_updates
+        self._stat_sums = {}
         if self.aux_group:
             losses["aux_state"] = getattr(self, "_aux_loss_sum", 0.0) / num_updates
             self._aux_loss_sum = 0.0
@@ -1256,14 +1399,27 @@ class FlashSACRGB(FlashSACDemo):
         terminated: torch.Tensor,
         gamma_n: float,
         aux_target: torch.Tensor | None = None,
+        backup_feats: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Holiday ``_update_critic`` with the target critic on target-encoder features and the online critic on online
         (gradient-carrying) features; the critic loss (plus ``aux_weight`` x the aux state-prediction loss) also steps
         the encoder."""
         with torch.no_grad():
-            next_actions, next_log_probs = self._actor_sample(actor_next_obs, training=False)
-            next_actions, next_log_probs = next_actions.clone(), next_log_probs.clone()
-            next_actor_entropy = self.temperature() * next_log_probs * float(self.critic_entropy_backup)
+            if self.target_pick_n > 0:
+                # next action = the target critic's pick among target_pick_n live-actor samples; no entropy term
+                k, b = self.target_pick_n, actor_next_obs.shape[0]
+                m, sd = self.actor.get_mean_and_std(actor_next_obs, training=False)
+                cand = torch.tanh(m.unsqueeze(0) + sd.unsqueeze(0) * torch.randn(k, *m.shape, device=m.device))
+                qs_c, _ = self._critic_eval_target(target_all[b:].repeat(k, 1), cand.flatten(0, 1), training=False)
+                q_c = torch.minimum(qs_c[0], qs_c[1]).float().view(k, b)
+                next_actions = cand[self._pick_index(q_c, self.target_pick_temp), torch.arange(b, device=m.device)].clone()
+                self._target_cand = cand
+                next_actor_entropy = torch.zeros(b, device=m.device)
+            else:
+                sampler = self._ref_actor.sample_action_logp if self._ref_actor is not None else self._actor_sample
+                next_actions, next_log_probs = sampler(actor_next_obs, training=False)  # pi_ref: evaluate the fixed policy
+                next_actions, next_log_probs = next_actions.clone(), next_log_probs.clone()
+                next_actor_entropy = self.temperature() * next_log_probs * float(self.critic_entropy_backup)
             act_all = torch.cat([actions_batch, next_actions], dim=0)
             qs_all, q_infos_all = self._critic_eval_target(target_all, act_all, training=True)
             next_qs = qs_all.chunk(2, dim=1)[1]
@@ -1279,6 +1435,25 @@ class FlashSACRGB(FlashSACDemo):
                 self.critic.min_v,
                 self.critic.max_v,
             )
+            if self.critic_backup == "mix":
+                # TD target = w T(frozen source) + (1 - w) T(learned); w = schedule, raised by the guard while the
+                # learned targets sit below the source's (UWLab-real-world-rl)
+                if self.backup_pick:
+                    f_lp, f_ent = self._frozen_next_pick(backup_feats[0], backup_feats[1], actions_batch, self._target_cand)
+                else:
+                    f_lp, f_ent, _ = self._frozen_next(backup_feats[0], backup_feats[1], actions_batch,
+                                                       backup_feats[2] if len(backup_feats) > 2 else None)
+                frozen_probs = self._compute_td_target(
+                    f_lp, rewards, terminated, f_ent, gamma_n, self.critic.num_bins, self.critic.min_v, self.critic.max_v)
+                w = self._schedule(self.backup_mix)
+                if self.backup_mix_guard_margin > 0.0:
+                    bins = torch.linspace(self.critic.min_v, self.critic.max_v, self.critic.num_bins, device=frozen_probs.device)
+                    gap = float(((frozen_probs - target_probs) * bins).sum(-1).mean())
+                    w = max(w, min(1.0, max(0.0, gap / self.backup_mix_guard_margin)))
+                    self._stat("backup_gap", torch.tensor(gap))
+                target_probs = w * frozen_probs + (1.0 - w) * target_probs
+                self._stat("backup_w", torch.tensor(w))
+            self._last_td_target = target_probs
         _, pred_q_infos = self.critic.evaluate(online_all, act_all, training=True)
         pred_log_probs = torch.chunk(pred_q_infos["log_prob"], 2, dim=1)[0]
         critic_loss = -(target_probs.unsqueeze(0) * pred_log_probs).sum(dim=-1).mean()
@@ -1318,6 +1493,65 @@ class FlashSACRGB(FlashSACDemo):
             self.encoder.normalize_parameters()
         return critic_loss.detach()
 
+    # -- frozen backup source (UWLab-real-world-rl: bootstrap from the frozen first-update checkpoint) ---------------
+    def freeze_backup_source(self) -> None:
+        """Freeze copies of the current encoder, actor, online critic and temperature as the backup source."""
+        src = {"encoder": copy.deepcopy(self.target_encoder if self.backup_src_target else self.encoder),
+               "actor": copy.deepcopy(self.actor),
+               "critic": copy.deepcopy(self.critic.critic_target if self.backup_src_target else self.critic.critic)}
+        if self.actor_encoder is not None:
+            src["actor_encoder"] = copy.deepcopy(self.actor_encoder)
+        for m in src.values():
+            m.requires_grad_(False).eval()
+        for m in list(src["critic"].modules()) + list(src["actor"].modules()):
+            if hasattr(m, "running_mean") and hasattr(m, "momentum"):
+                m.momentum = 0.0  # batch statistics like the live critic, running statistics never change
+        src["alpha"] = self.temperature().detach().clone().reshape(())
+        self._backup_src = src
+        print(f"[FlashSACRGB] critic_backup={self.critic_backup} ({self.critic_backup_reduce} over critics): froze the "
+              f"backup source (alpha {float(src['alpha']):.5f}) at update_step {self.update_step}", flush=True)
+
+    @torch.no_grad()
+    def _frozen_next(self, feat: torch.Tensor, next_feat: torch.Tensor, actions_batch: torch.Tensor,
+                     actor_next_feat: torch.Tensor | None = None):
+        """Next-state categorical log-probs (B, bins), entropy term (B,) and actions from the frozen source; the critic
+        sees (s, a) and (s', a') in one training-mode forward, like the live target critic."""
+        src = self._backup_src
+        actions, log_probs = src["actor"].sample_action_logp(next_feat if actor_next_feat is None else actor_next_feat, training=False)
+        entropy = src["alpha"] * log_probs
+        qs_all, info = src["critic"](torch.cat([feat, next_feat]), torch.cat([actions_batch, actions]), True)
+        lp = self._reduce_src(qs_all.chunk(2, dim=1)[1], info["log_prob"].chunk(2, dim=1)[1])
+        return lp, entropy, actions
+
+    @torch.no_grad()
+    def _frozen_next_pick(self, feat: torch.Tensor, next_feat: torch.Tensor, actions_batch: torch.Tensor, cand: torch.Tensor):
+        """The frozen source critic re-scores the target pick's candidates (K, B, A) on its own features and draws its own
+        pick (target_pick_temp); returns next-state categorical log-probs (B, bins) and a zero entropy term."""
+        src = self._backup_src
+        k, b = cand.shape[0], cand.shape[1]
+        qs_c, _ = src["critic"](next_feat.repeat(k, 1), cand.flatten(0, 1), False)
+        q_c = torch.minimum(qs_c[0], qs_c[1]).float().view(k, b)
+        actions = cand[self._pick_index(q_c, self.target_pick_temp), torch.arange(b, device=cand.device)]
+        qs_all, info = src["critic"](torch.cat([feat, next_feat]), torch.cat([actions_batch, actions]), True)
+        lp = self._reduce_src(qs_all.chunk(2, dim=1)[1], info["log_prob"].chunk(2, dim=1)[1])
+        return lp, torch.zeros(b, device=cand.device)
+
+    def _reduce_src(self, qs: torch.Tensor, lp: torch.Tensor) -> torch.Tensor:
+        if self.critic_backup_reduce == "min":
+            return self._select_min_q(qs, lp)
+        return torch.logsumexp(lp, dim=0) - math.log(lp.shape[0])
+
+    @property
+    def needs_source(self) -> bool:
+        return self.critic_backup != "learned"
+
+    def _schedule(self, sched: tuple) -> float:
+        start, end, n = sched
+        return start if n <= 0 else start + (end - start) * min(1.0, self.update_step / n)
+
+    def _stat(self, key: str, value: torch.Tensor) -> None:
+        self._stat_sums[key] = self._stat_sums.get(key, 0.0) + float(value)
+
     def train_mode(self) -> None:
         super().train_mode()
         self.encoder.train()
@@ -1348,6 +1582,11 @@ class FlashSACRGB(FlashSACDemo):
             if self.actor_encoder_optimizer is not None:
                 saved["actor_encoder_optimizer_state_dict"] = self.actor_encoder_optimizer.state_dict()
         saved["expert_bc_weight_now"] = self._bc_weight_now
+        if self._ref_actor is not None and self._ref_ready:
+            saved["awac_ref_actor"] = self._ref_actor.state_dict()
+        if self._backup_src is not None:
+            saved["backup_source"] = {k: (v.state_dict() if isinstance(v, nn.Module) else v)
+                                      for k, v in self._backup_src.items()}
         if self.ema_actor is not None:
             saved["ema_actor_state_dict"] = self.ema_actor.state_dict()
             saved["ema_encoder_state_dict"] = self.ema_encoder.state_dict()
@@ -1391,6 +1630,25 @@ class FlashSACRGB(FlashSACDemo):
                 if sch is not None:
                     sch.last_epoch = -1
                     sch.step()
+        if load_cfg is None or load_cfg.get("optimizer", True):
+            # loaded optimizer / scheduler states carry their own base LRs
+            for name, scheduler in (("actor", self.actor_scheduler), ("temperature", self.temperature_scheduler)):
+                lr = self._requested_lrs[name]
+                if lr >= 0.0 and abs(scheduler.base_lrs[0] - lr) > 1e-12:
+                    print(f"[FlashSACRGB] WARNING: loaded {name} optimizer base LR {scheduler.base_lrs[0]:g} overrides "
+                          f"{name}_learning_rate={lr:g} (use reset_optimizers to apply it)")
+        if self._ref_actor is not None and "awac_ref_actor" in loaded_dict:
+            self._ref_actor.load_state_dict(loaded_dict["awac_ref_actor"])
+            self._ref_ready = True
+        if self.needs_source and "backup_source" in loaded_dict:
+            saved = loaded_dict["backup_source"]
+            self.freeze_backup_source()
+            for k in ("encoder", "actor", "critic", "actor_encoder"):
+                if k in self._backup_src and k in saved:
+                    self._backup_src[k].load_state_dict(saved[k], strict=strict)
+            self._backup_src["alpha"] = saved["alpha"].to(self.device).reshape(())
+            print(f"[FlashSACRGB] restored the saved backup source (alpha {float(self._backup_src['alpha']):.5f})",
+                  flush=True)
         if self.bc_gate_every > 0 and "expert_bc_weight_now" in loaded_dict:
             self._bc_weight_now = min(float(loaded_dict["expert_bc_weight_now"]), self.expert_bc_weight)
         if self.ema_actor is not None:
@@ -1590,6 +1848,19 @@ class FlashSACRGBAlgorithmCfg(FlashSACDemoAlgorithmCfg):
     critic_pick_every: int = 0
     """Act with the critic's best of ``critic_pick_n`` policy samples in every k-th non-expert env (0 = off; 2, 4, 8, 16)."""
     critic_pick_n: int = 16
+    critic_pick_temp: float = 0.0
+    """Acting pick: 0 = argmax; > 0 = draw from softmax over per-state standardized Q at this temperature."""
+    critic_pick_fresh: bool = False
+    """Acting pick: fresh critic_pick_n samples every step (no candidate riding the exploration noise)."""
+    critic_pick_frozen_steps: int = 0
+    """The frozen backup-source critic + encoder make the acting pick for the first N env steps."""
+    target_pick_n: int = 0
+    """TD target next action = the target critic's pick among N live-actor samples (0 = actor sample); no entropy term."""
+    target_pick_temp: float = 1.0
+    backup_pick: bool = False
+    """critic_backup=mix: the frozen source re-scores the target pick's candidates with its own pick (no entropy)."""
+    backup_src_target: bool = False
+    """Freeze the backup source from the target critic + target encoder (instead of the online ones)."""
     actor_q_encoder: bool = False
     expert_bc_loss: str = "mse"
     """"mse", "weighted_mse" (teacher-std-weighted squared error on the mean) or "weighted_l2": teacher-std-weighted L2 norm on the mean + L2 norm on the std, pre-squash (DEXTRAH-style,
@@ -1600,6 +1871,19 @@ class FlashSACRGBAlgorithmCfg(FlashSACDemoAlgorithmCfg):
     actor_freeze_bn_stats: bool = False
     actor_critic_norm: str = "batch"
     actor_encoder: str = "shared"
+    num_eval_envs: int = 0
+    actor_bn: str = "update"
+    critic_bn: str = "update"
+    awac_ref_period: int = 0
+    critic_backup: str = "learned"
+    critic_backup_reduce: str = "min"
+    backup_mix_w0: float = 1.0
+    backup_mix_w_end: float = 0.0
+    backup_mix_anneal_updates: int = 0
+    backup_mix_guard_margin: float = 0.0
+    actor_delay_updates: int = 0
+    actor_learning_rate: float = -1.0
+    temperature_learning_rate: float = -1.0
     """"shared" (one encoder; the actor reads its detached features), or a separate actor encoder, copied from the
     critic's at construction / load: "frozen" (never trained) or "trained" (by the actor's whole loss: BC + Q + entropy).
     With a separate encoder BC never reaches the critic's encoder."""

@@ -30,8 +30,11 @@ class ExpertBuffer:
         else:
             data = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
         meta = data.get("metadata", {})
-        for key, want in (("n_step", n_step), ("gamma", gamma), ("obs_groups", groups)):
+        for key, want in (("n_step", n_step), ("gamma", gamma)):
             assert meta.get(key) == want, f"expert buffer {path}: {key} {meta.get(key)!r} != run's {want!r}"
+        # the buffer may hold more groups than the run needs (as UWLab-real-world-rl)
+        missing = set(groups) - set(meta.get("obs_groups", []))
+        assert not missing, f"expert buffer {path}: obs_groups {meta.get('obs_groups')!r} lack the run's {sorted(missing)}"
         n = int(data["num_in_buffer"])
 
         def take(v: torch.Tensor) -> torch.Tensor:

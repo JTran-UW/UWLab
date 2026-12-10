@@ -626,6 +626,9 @@ PY
             fi
             # install the learning frameworks specified
             ${pip_command} -e "${UWLAB_PATH}/source/uwlab_rl[${framework_name}]"
+            if [ "${framework_name}" = "all" ] || [ "${framework_name}" = "flashsac" ]; then
+                ${pip_command} --no-deps -e "${UWLAB_PATH}/third_party/rsl_rl_flashsac"
+            fi
 
             # in some rare cases, torch might not be installed properly by setup.py, add one more check here
             # can prevent that from happening
