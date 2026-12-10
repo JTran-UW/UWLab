@@ -972,6 +972,63 @@ not total elapsed wall-clock time.
 
 ----
 
+More FurnitureBench Assemblies
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Additional FurnitureBench parts are registered as object variants in the reset-state, grasp-sampling,
+partial-assembly and RL configs, and go through the same pipeline as the parts above. Success is scored at
+each receptive's ``assembled_offset``; for the desk top and stool seat, which have several holes, that is the
+first hole.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Assembly
+     - ``env.scene.insertive_object``
+     - ``env.scene.receptive_object``
+   * - Round table: leg into top
+     - ``fbroundleg``
+     - ``fbroundtop``
+   * - Round table: base onto leg
+     - ``fbroundbase``
+     - ``fbroundtopleg``
+   * - Lamp: bulb into base
+     - ``fblampbulb``
+     - ``fblampbase``
+   * - Lamp: hood onto bulb
+     - ``fblamphood``
+     - ``fblampbasebulb``
+   * - Desk: leg into top
+     - ``fbdeskleg``
+     - ``fbdesktop``
+   * - Stool: leg into seat
+     - ``fbstoolleg``
+     - ``fbstoolseat``
+
+Pre-generated reset and grasp datasets exist for the round table (both pairs), stool, lamp hood and desk pairs, in
+the ``Datasets/OmniReset`` folder of the asset repository. They were collected with an earlier version of the reset
+pipeline (see the folder's ``README.md``). Train on them with
+
+.. code:: bash
+
+   env.events.reset_from_reset_states.params.dataset_dir=https://huggingface.co/datasets/jtran-uw/uwlab-assets/resolve/72ed85943fdc7a9af690c3c1775e807baf32c0aa/Datasets/OmniReset
+
+For the lamp bulb pair, or to regenerate any pair, run Steps 1-3 of any tab above with the variant names from the
+table and pass the output directory the same way.
+
+**Task variants.** Each takes the same ``env.scene.*`` overrides as ``...-State-v0``:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Task
+     - Description
+   * - ``OmniReset-Ur5eRobotiq2f85-RelCartesianOSC-PointCloud-v0``
+     - PointNet actor on proprioception plus 64 points per object (robot-base frame, per-object label);
+       privileged state critic.
+
+----
+
 Modifying RSL-RL
 ^^^^^^^^^^^^^^^^
 

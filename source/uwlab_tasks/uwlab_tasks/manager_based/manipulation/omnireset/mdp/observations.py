@@ -315,3 +315,67 @@ def binary_force_contact(
     force_norm = torch.norm(sensor.data.force.torch[:, body_idx], dim=-1)  # (N,)
     contact = (force_norm > force_threshold).float()
     return contact.unsqueeze(-1)  # (N, 1)
+
+
+class ObjectsPointCloud(ManagerTermBase):
+    """Points on several objects' collider meshes, posed every step, in a reference frame. Output (E, sum n, 4):
+    xyz plus a per-object label channel (e.g. -1 insertive, +1 receptive).
+
+    A pool of ``pool_factor * num_points`` FPS points per object is sampled once; each env draws a random subset of
+    ``num_points`` and redraws it at every reset (``resample_on_reset``), so point order carries no fixed identity.
+    """
+
+    def __init__(self, cfg: ObservationTermCfg, env: ManagerBasedEnv):
+        super().__init__(cfg, env)
+        p = cfg.params
+        self.objects: list[RigidObject] = [env.scene[c.name] for c in p["object_cfgs"]]
+        self.labels = [float(v) for v in p["labels"]]
+        self.num_points = int(p.get("num_points", 64))
+        pool = self.num_points * int(p.get("pool_factor", 8))
+        self.ref_asset = env.scene[p.get("ref_cfg", SceneEntityCfg("robot")).name]
+        self.pools, self.idx = [], []
+        for obj in self.objects:
+            pattern = obj.cfg.prim_path.replace("{ENV_REGEX_NS}", ".*")
+            pts = utils.sample_object_point_cloud(
+                num_envs=env.num_envs, num_points=pool, prim_path_pattern=pattern, device=str(env.device)
+            )
+            if pts is None:
+                raise ValueError(f"No colliders found to sample points on {obj.cfg.prim_path}")
+            pts = pts.expand(env.num_envs, -1, -1) if pts.shape[0] == 1 else pts
+            self.pools.append(pts)
+            self.idx.append(
+                torch.rand(env.num_envs, pts.shape[1], device=env.device).argsort(dim=1)[:, : self.num_points]
+            )
+        self.label_tensor = torch.cat([torch.full((self.num_points, 1), lab, device=env.device) for lab in self.labels])
+
+    def __call__(
+        self,
+        env: ManagerBasedEnv,
+        object_cfgs: list[SceneEntityCfg],
+        labels: list[float],
+        num_points: int = 64,
+        pool_factor: int = 8,
+        ref_cfg: SceneEntityCfg | None = None,
+        resample_on_reset: bool = True,
+    ) -> torch.Tensor:
+        if resample_on_reset and hasattr(env, "episode_length_buf"):
+            reset = env.episode_length_buf == 0
+            if reset.any():
+                for k, pool in enumerate(self.pools):
+                    n = int(reset.sum())
+                    self.idx[k][reset] = torch.rand(n, pool.shape[1], device=pool.device).argsort(dim=1)[
+                        :, : self.num_points
+                    ]
+        ref_pos, ref_quat = self.ref_asset.data.root_pos_w.torch, self.ref_asset.data.root_quat_w.torch
+        out = []
+        for obj, pool, idx in zip(self.objects, self.pools, self.idx):
+            local = torch.gather(pool, 1, idx.unsqueeze(-1).expand(-1, -1, 3))
+            q = obj.data.root_quat_w.torch.unsqueeze(1).expand(-1, self.num_points, -1)
+            pts_w = math_utils.quat_apply(q, local) + obj.data.root_pos_w.torch.unsqueeze(1)
+            out.append(
+                math_utils.quat_apply_inverse(
+                    ref_quat.unsqueeze(1).expand(-1, self.num_points, -1), pts_w - ref_pos.unsqueeze(1)
+                )
+            )
+        pts = torch.cat(out, dim=1)
+        return torch.cat([pts, self.label_tensor.unsqueeze(0).expand(pts.shape[0], -1, -1)], dim=-1)

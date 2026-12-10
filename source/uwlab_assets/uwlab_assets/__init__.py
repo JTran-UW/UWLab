@@ -34,6 +34,14 @@ assets and compatible state checkpoints live on ``isaaclab3``; ``main`` keeps th
 
 UWLAB_CLOUD_ASSETS_DIR = f"{UWLAB_CLOUD_ASSETS_REPO}/resolve/{UWLAB_CLOUD_ASSETS_REVISION}"
 
+UWLAB_JTRAN_ASSETS_REPO = "https://huggingface.co/datasets/jtran-uw/uwlab-assets"
+"""HuggingFace dataset repository holding the square leg, drawer bottom, round table, stool, desk and lamp parts."""
+
+UWLAB_JTRAN_ASSETS_REVISION = "72ed85943fdc7a9af690c3c1775e807baf32c0aa"  # branch main
+"""Pinned commit of :data:`UWLAB_JTRAN_ASSETS_REPO`."""
+
+UWLAB_JTRAN_ASSETS_DIR = f"{UWLAB_JTRAN_ASSETS_REPO}/resolve/{UWLAB_JTRAN_ASSETS_REVISION}"
+
 
 def _extract_revision_and_relative_path(url: str) -> tuple[str, str]:
     """Split a HuggingFace resolve URL into ``(revision, repo-relative path)``.
