@@ -553,6 +553,8 @@ class RewardsCfg:
 
     action_magnitude = RewTerm(func=task_mdp.action_l2_clamped, weight=-1e-4)
 
+    action_l1_arm = RewTerm(func=task_mdp.action_l1_arm_normalized, weight=0.0)
+
     action_rate = RewTerm(func=task_mdp.action_rate_l2_clamped, weight=-1e-3)
 
     joint_vel = RewTerm(

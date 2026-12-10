@@ -38,6 +38,7 @@ from uwlab_assets.robots.ur5e_robotiq_gripper import EXPLICIT_UR5E_ROBOTIQ_2F85
 from .actions import Ur5eRobotiq2f85RelativeOSCEvalAction
 from .rl_state_cfg import (
     FinetuneEvalEventCfg,
+    FinetuneEventCfg,
     POSE_OBS_CLIP,
     ObservationsCfg,
     RlStateSceneCfg,
@@ -1523,6 +1524,48 @@ class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArm
             cam.renderer_cfg = cam.renderer_cfg.replace(**OR_LIGHTING_RENDER)
 
 
+def _pose_term(target: SceneEntityCfg, root: SceneEntityCfg, rotation_repr: str) -> ObsTerm:
+    return ObsTerm(
+        func=task_mdp.target_asset_pose_in_root_asset_frame,
+        params={"target_asset_cfg": target, "root_asset_cfg": root, "rotation_repr": rotation_repr},
+    )
+
+
+@configclass
+class HasTeacherPolicyObsCfg(ObsGroup):
+    """The 395-d ``policy`` group of yandaboa's HasTeacher state teachers (5-frame history, term-major, no noise):
+    the standard state-expert terms with both peg poses in the ``square_peg`` encoding; never an actor/critic input."""
+
+    insertive_asset_in_receptive_asset_frame = _pose_term(
+        SceneEntityCfg("insertive_object"), SceneEntityCfg("receptive_object"), "square_peg"
+    )
+    prev_actions = ObsTerm(func=task_mdp.last_action)
+    joint_pos = ObsTerm(func=task_mdp.joint_pos)
+    end_effector_pose = _pose_term(SceneEntityCfg("robot", body_names="wrist_3_link"), SceneEntityCfg("robot"), "axis_angle")
+    insertive_asset_pose = _pose_term(
+        SceneEntityCfg("insertive_object"), SceneEntityCfg("robot", body_names="wrist_3_link"), "square_peg"
+    )
+    receptive_asset_pose = _pose_term(
+        SceneEntityCfg("receptive_object"), SceneEntityCfg("robot", body_names="wrist_3_link"), "axis_angle"
+    )
+
+    def __post_init__(self):
+        self.enable_corruption = False
+        self.concatenate_terms = True
+        self.history_length = 5
+
+
+@configclass
+class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsSGSORLightHasTeacherCfg(
+    Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsSGSORLightCfg
+):
+    """The raw-image ORLight SGS task plus the ``teacher`` obs group of yandaboa's multimodal HasTeacher BC teacher."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.observations.teacher = HasTeacherPolicyObsCfg()
+
+
 @configclass
 class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsSGSDino3TailORLightHoldoutCfg(Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsSGSDino3TailORLightCfg):
     """Dino3Tail-ORLight with eval-only uniform-reset envs (every 8th policy env): plain / best-of-N / worst-of-N by Q."""
@@ -1530,3 +1573,42 @@ class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArm
     def __post_init__(self):
         super().__post_init__()
         self.events.reset_from_reset_states.params["sgs"].update(uniform_monitor_every=8, holdout_arms=True)
+
+
+@configclass
+class Ur5eRobotiq2f85RelCartesianOSCVisionRoundTrunkCfg(Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsSGSDino3TailORLightCfg):
+    """Dino3Tail-ORLight on FurnitureBench round-table trunk (round leg into the table top), matched to its PhysX state
+    expert (``State-Finetune-v0`` with sysid / OSC-gain randomization and the action scale frozen at full progress):
+    43-D expert obs, 1.0 rad pose-error clip, 32 s episodes, 5-frame ``vision_state``. Run on PhysX (no Newton preset)."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        from uwlab_assets import UWLAB_JTRAN_ASSETS_DIR
+
+        self.scene.insertive_object = variants["scene.insertive_object"]["fbroundleg"].replace()
+        self.scene.receptive_object = variants["scene.receptive_object"]["fbroundtop"].replace()
+        self.commands.task_command.insertive_symmetry = None
+        self.commands.task_command.receptive_symmetry = None
+        for name in ("insertive_asset_pose", "receptive_asset_pose"):
+            getattr(self.observations.aux_state, name).params["symmetry"] = None
+        from uwlab_assets.robots.ur5e_robotiq_gripper.kinematics import ARM_JOINT_NAMES
+
+        self.observations.policy = ObservationsCfg.PolicyCfg()
+        self.observations.vision_state.joint_pos = ObsTerm(  # PhysX-only task: the plain term, not the physics preset
+            func=task_mdp.joint_pos, params={"asset_cfg": SceneEntityCfg("robot", joint_names=ARM_JOINT_NAMES, preserve_order=True)})
+        for name in ("prev_actions", "joint_pos", "end_effector_pose"):
+            getattr(self.observations.vision_state, name).history_length = 5
+        ft = FinetuneEventCfg()
+        for name in ("randomize_arm_sysid", "randomize_osc_gains"):
+            term = getattr(ft, name)
+            term.params["initial_scale_progress"] = 1.0
+            setattr(self.events, name, term)
+        self.actions.arm.scale_xyz_axisangle = (0.01, 0.01, 0.002, 0.02, 0.02, 0.2)
+        self.actions.arm.pose_error_clip = (0.05, 1.0)
+        reset = self.events.reset_from_reset_states.params
+        reset["dataset_dir"] = f"{UWLAB_JTRAN_ASSETS_DIR}/Datasets/OmniReset"
+        reset["probs"] = [1.0, 1.0, 1.0, 1.0]
+        self.rewards.ee_asset_distance = None
+        self.rewards.dense_success_reward = None
+        self.episode_length_s = 32.0
+        self.events.lower_table_mat = None  # Newton-contact offset; PhysX rests objects on the mat

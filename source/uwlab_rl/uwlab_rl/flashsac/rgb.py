@@ -13,6 +13,7 @@ features; the target critic sees an EMA target encoder. Images are stored in the
 from __future__ import annotations
 
 import copy
+import math
 import os
 
 import torch
@@ -23,6 +24,7 @@ from tensordict import TensorDict
 from isaaclab.utils import configclass
 from rsl_rl.utils import resolve_obs_groups
 from rsl_rl_flashsac.models import FlashSACActor, FlashSACCritic
+from rsl_rl_flashsac.modules.flash_sac_layers import EnsembleUnitBatchNorm, UnitBatchNorm
 from rsl_rl_flashsac.utils import resolve_callable
 
 from .demo_mixing import FlashSACDemo, FlashSACDemoAlgorithmCfg
@@ -421,6 +423,39 @@ BC_GROUP = "expert_action"
 """Replay obs group holding the state expert's action for the stored observation (``expert_bc_weight`` > 0)."""
 
 
+class UnitLayerNorm(nn.Module):
+    """LayerNorm with (Ensemble)UnitBatchNorm's interface and parameter re-normalization; no running statistics."""
+
+    def __init__(self, bn: nn.Module):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones_like(bn.weight))
+        self.bias = nn.Parameter(torch.zeros_like(bn.bias))
+        self.eps = bn.eps
+
+    def forward(self, x: torch.Tensor, training: bool = False) -> torch.Tensor:
+        x = (x - x.mean(-1, keepdim=True)) * torch.rsqrt(x.var(-1, correction=0, keepdim=True) + self.eps)
+        w, b = (self.weight.unsqueeze(1), self.bias.unsqueeze(1)) if self.weight.dim() == 2 else (self.weight, self.bias)
+        return x * w + b
+
+    def normalize_parameters(self) -> None:
+        scale, bias = self.weight.data, self.bias.data
+        factor = math.sqrt(scale.shape[-1]) * torch.rsqrt(torch.sum(scale * scale + bias * bias, dim=-1, keepdim=True) + 1e-8)
+        self.weight.data.copy_(scale * factor)
+        self.bias.data.copy_(bias * factor)
+
+
+def use_layer_norm(module: nn.Module) -> int:
+    """Replace every (Ensemble)UnitBatchNorm under ``module`` by a UnitLayerNorm; returns the number replaced."""
+    n = 0
+    for name, child in module.named_children():
+        if isinstance(child, (UnitBatchNorm, EnsembleUnitBatchNorm)):
+            setattr(module, name, UnitLayerNorm(child))
+            n += 1
+        else:
+            n += use_layer_norm(child)
+    return n
+
+
 class FlashSACRGB(FlashSACDemo):
     """FlashSAC (+ optional expert mixing) on pixel + state observations through a critic-trained shared encoder."""
 
@@ -441,6 +476,7 @@ class FlashSACRGB(FlashSACDemo):
         aux_head: str = "linear",
         aux_hidden_dim: int = 256,
         aux_weight: float = 1.0,
+        aux_encoder: str = "critic",
         aux_dim: int = 0,
         policy_ema: float = 0.0,
         image_aug: bool = False,
@@ -457,6 +493,11 @@ class FlashSACRGB(FlashSACDemo):
         critic_pick_n: int = 16,
         actor_q_encoder: bool = False,
         expert_bc_loss: str = "mse",
+        expert_bc_sigma_weight: float = 1.0,
+        actor_lr_scale: float = 1.0,
+        actor_freeze_bn_stats: bool = False,
+        actor_critic_norm: str = "batch",
+        actor_encoder: str = "shared",
         expert_bc_std_floor: tuple = (0.05, 0.03, 0.035, 0.06, 0.05, 0.035, 0.33),
         critic_entropy_backup: bool = True,
         expert_bc_weight_final: float = -1.0,
@@ -470,6 +511,10 @@ class FlashSACRGB(FlashSACDemo):
         expert_bc_weight_min: float = 0.01,
         expert_bc_gate_key: str = "Curriculum/reset_event_log/Metrics/monitor_env_end_of_episode_success_rate",
         expert_bc_encoder: bool = False,
+        caps_temporal_weight: float = 0.0,
+        lr_schedule_reset_on_load: bool = False,
+        explorer_env_every: int = 0,
+        explorer_resync_every: int = 500,
         lr_schedule_per_update: bool = False,
         replay_audit_every: int = 0,
         replay_audit_envs: str = "0,1",
@@ -499,10 +544,18 @@ class FlashSACRGB(FlashSACDemo):
         self.bc_gate_start = int(expert_bc_gate_start)
         self.critic_pick_every, self.critic_pick_n, self._pick_ids = int(critic_pick_every), int(critic_pick_n), None
         self._holdout_arms = self._store_ids = None
-        assert expert_bc_loss in ("mse", "weighted_l2"), expert_bc_loss
+        assert expert_bc_loss in ("mse", "weighted_l2", "weighted_mse"), expert_bc_loss
         self.expert_bc_loss, self._bc_std_floor = expert_bc_loss, torch.tensor(list(expert_bc_std_floor), dtype=torch.float32)
         self._bc_mu_sum = self._bc_sigma_sum = 0.0
+        self.caps_temporal_weight, self._caps_sum = float(caps_temporal_weight), 0.0
+        self.lr_schedule_reset_on_load = bool(lr_schedule_reset_on_load)
         self._pick_noise = None
+        self.expert_bc_sigma_weight = expert_bc_sigma_weight
+        self.actor_freeze_bn_stats = actor_freeze_bn_stats
+        assert not actor_freeze_bn_stats or actor_eval_bn, "actor_freeze_bn_stats needs actor_eval_bn"
+        if actor_lr_scale != 1.0:
+            base = self.critic_scheduler.lr_lambdas[0]
+            self.actor_scheduler = torch.optim.lr_scheduler.LambdaLR(self.actor_optimizer, lr_lambda=lambda s: base(s) * actor_lr_scale)
         assert expert_bc_loss == "mse" or not (expert_bc_on_mean or actor_q_encoder), "weighted_l2 has its own mean/std terms"
         self.actor_q_encoder = bool(actor_q_encoder)
         assert not actor_q_encoder or (actor_eval_bn and expert_bc_on_mean and expert_bc_encoder), 'actor_q_encoder builds on the fixed BC path'
@@ -536,6 +589,9 @@ class FlashSACRGB(FlashSACDemo):
         assert not self.use_amp, "FlashSACRGB keeps fp32 (use_amp=False)"
         # auxiliary state prediction: a head on the image embedding regresses the (running-normalized) aux_group obs
         self.aux_group, self.aux_weight, self.image_embed_dim = aux_group, aux_weight, image_embed_dim
+        assert aux_encoder in ("critic", "actor", "both"), aux_encoder
+        assert aux_encoder == "critic" or (aux_group and actor_encoder == "trained"), "aux_encoder=actor|both needs aux_group and actor_encoder=trained"
+        self.aux_encoder, self._aux_actor_target = aux_encoder, None
         self.aux_head = self.aux_optimizer = None
         if aux_group:
             assert aux_head in ("linear", "mlp"), f"aux_head must be 'linear' or 'mlp', got {aux_head!r}"
@@ -548,12 +604,39 @@ class FlashSACRGB(FlashSACDemo):
             self.aux_mean = torch.zeros(aux_dim, device=self.device)
             self.aux_m2 = torch.zeros(aux_dim, device=self.device)
             self.aux_count = torch.zeros((), device=self.device)
+        # actor-encoder aux: the critic head itself ("actor") or a second head ("both", the critic keeps its own)
+        self._actor_aux_head, self._actor_aux_opt = (self.aux_head, self.aux_optimizer) if aux_encoder == "actor" else (None, None)
+        if aux_encoder == "both":
+            self._actor_aux_head = copy.deepcopy(self.aux_head)
+            self._actor_aux_opt = torch.optim.Adam(self._actor_aux_head.parameters(), lr=self.critic_optimizer.param_groups[0]["initial_lr"])
+        self._aux_actor_loss_sum, self._aux_stats_ready = 0.0, False
         # EMA copy of the policy (actor + encoder, incl. BatchNorm stats), updated after every gradient update
         self.policy_ema = policy_ema
+        assert actor_encoder in ("shared", "frozen", "trained"), actor_encoder
+        self.actor_encoder_mode = actor_encoder
+        self.actor_encoder = None
+        self.actor_encoder_optimizer = None
+        if actor_encoder != "shared":
+            self.actor_encoder = copy.deepcopy(self.encoder)
+            if actor_encoder == "frozen" or self.encoder_optimizer is None:
+                self.actor_encoder.requires_grad_(False)
+            else:
+                ids = {id(p) for p in (self.actor_encoder.backbone_parameters() if hasattr(self.actor_encoder, "backbone_parameters") else [])}
+                groups = [{"params": [p for p in self.actor_encoder.parameters() if id(p) not in ids], "lr": self.encoder_optimizer.param_groups[0]["lr"]}]
+                if ids:
+                    groups.append({"params": [p for p in self.actor_encoder.parameters() if id(p) in ids], "lr": self.encoder_optimizer.param_groups[1]["lr"]})
+                self.actor_encoder_optimizer = torch.optim.Adam(groups)
+        # explorer: a second actor head (no BC) acting in every explorer_env_every-th free env, reset to the actor periodically
+        self.explorer = self.explorer_optimizer = self.explorer_env_ids = None
+        self.explorer_env_every, self.explorer_resync_every = int(explorer_env_every), int(explorer_resync_every)
+        self._explorer_sums = {"loss": 0.0, "drift": 0.0, "n": 0}
+        if self.explorer_env_every > 0:
+            self.explorer = copy.deepcopy(self.actor)
+            self.explorer_optimizer = torch.optim.Adam(self.explorer.parameters(), lr=self.actor_optimizer.param_groups[0]["lr"])
         self.ema_actor = self.ema_encoder = None
         if policy_ema > 0.0:
             self.ema_actor = copy.deepcopy(self.actor).requires_grad_(False)
-            self.ema_encoder = copy.deepcopy(self.encoder).requires_grad_(False)
+            self.ema_encoder = copy.deepcopy(self.policy_encoder).requires_grad_(False)
         self.image_aug = None
         self.image_aug_paired = image_aug_version == 2
         if image_aug:
@@ -596,6 +679,11 @@ class FlashSACRGB(FlashSACDemo):
         print(f"[replay_audit] wrote {path} (batch {k}, {steps} steps x envs {self.replay_audit_envs})", flush=True)
 
     # -- features --------------------------------------------------------------------------------------------------
+    @property
+    def policy_encoder(self) -> nn.Module:
+        """The encoder the actor reads (the critic's unless ``actor_encoder`` is separate)."""
+        return self.actor_encoder if self.actor_encoder is not None else self.encoder
+
     def _encode(self, obs: TensorDict, encoder: nn.Module) -> torch.Tensor:
         return encoder(obs[self.image_group].float(), obs[self.state_group].float())
 
@@ -606,13 +694,62 @@ class FlashSACRGB(FlashSACDemo):
     def act(self, obs: TensorDict) -> torch.Tensor:
         with torch.no_grad():
             feature = self._encode(obs, self.encoder)
-        actions = super().act(self._feature_td(feature))
+            actor_feature = feature if self.actor_encoder is None else self._encode(obs, self.actor_encoder)
+        actions = super().act(self._feature_td(actor_feature))
         if self.critic_pick_every > 0:
-            actions = self._pick_by_critic(feature, actions)
+            actions = self._pick_by_critic(feature, actions, actor_feature)
+        if self.explorer_env_ids is not None:
+            with torch.no_grad():
+                ids = self.explorer_env_ids
+                m, s = self.explorer.get_mean_and_std(actor_feature[ids], training=False)
+                noise = self._cached_noise[ids] if self._cached_noise is not None and self._cached_noise.shape[0] == actions.shape[0] else torch.randn_like(m)
+                actions = actions.clone()
+                actions[ids] = torch.tanh(m + s * noise).to(actions.dtype)
+                self._last_actions = actions
         # the features carry no expert obs group, so the expert envs are applied here, on the raw obs
         actions = self._apply_expert_envs(obs, actions)
         self._last_obs = self._with_expert_label(obs)  # the replay buffer stores raw pixels + state
         return actions
+
+    def set_explorer_envs(self, num_envs: int) -> torch.Tensor | None:
+        """Explorer envs: every ``explorer_env_every``-th env that is neither an expert nor a holdout env (offset 1, so
+        never a best-of-N env for even ``critic_pick_every``)."""
+        if self.explorer is None:
+            return None
+        free = torch.ones(num_envs, dtype=torch.bool, device=self.device)
+        if self.expert_env_ids is not None:
+            free[self.expert_env_ids] = False
+        if self._holdout_arms is not None:
+            free &= self._holdout_arms < 0
+        self.explorer_env_ids = free.nonzero().flatten()[1 :: self.explorer_env_every]
+        return self.explorer_env_ids
+
+    @torch.no_grad()
+    def _maybe_resync_explorer(self) -> None:
+        if self.explorer is not None and self.explorer_resync_every > 0 and (self._audit_calls - 1) % self.explorer_resync_every == 0:
+            self.explorer.load_state_dict(self.actor.state_dict())
+            self.explorer_optimizer.state.clear()
+
+    def _update_explorer(self, obs: torch.Tensor, next_obs: torch.Tensor, critic_obs: torch.Tensor) -> None:
+        """SAC actor step for the explorer head (Q + entropy, shared temperature, no BC), on detached actor features."""
+        with torch.autocast(device_type=self._device_type, dtype=torch.float16, enabled=self.use_amp):
+            a_all, lp_all = self.explorer.sample_action_logp(torch.cat([obs, next_obs], dim=0), training=True)
+            a, lp = a_all[: obs.shape[0]], lp_all[: obs.shape[0]]
+            self.critic.critic.requires_grad_(False)
+            qs, _ = self._critic_eval(critic_obs, a, training=False)
+            self.critic.critic.requires_grad_(True)
+            loss = (lp * self.temperature().detach() - torch.minimum(qs[0], qs[1])).mean()
+        self.explorer_optimizer.zero_grad(set_to_none=True)
+        loss.float().backward()
+        if self.is_multi_gpu:
+            self.reduce_parameters(list(self.explorer.parameters()))
+        self.explorer_optimizer.step()
+        with torch.no_grad():
+            drift = (torch.tanh(self.explorer.get_mean_and_std(obs, training=False)[0])
+                     - torch.tanh(self.actor.get_mean_and_std(obs, training=False)[0])).abs().mean()
+        self._explorer_sums["loss"] += loss.item()
+        self._explorer_sums["drift"] += drift.item()
+        self._explorer_sums["n"] += 1
 
     def set_holdout_arms(self, arms: torch.Tensor) -> None:
         """Eval-only envs (``arms`` >= 0: 0 plain sample, 1 best of N, 2 worst of N by the critic): never stored in replay."""
@@ -621,7 +758,7 @@ class FlashSACRGB(FlashSACDemo):
         self._store_ids = (self._holdout_arms < 0).nonzero().flatten()
 
     @torch.no_grad()
-    def _pick_by_critic(self, feature: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
+    def _pick_by_critic(self, feature: torch.Tensor, actions: torch.Tensor, actor_feature: torch.Tensor | None = None) -> torch.Tensor:
         """Every ``critic_pick_every``-th non-expert env (1 = all) acts with the best of ``critic_pick_n`` policy samples under
         the min of the two critics; holdout envs by their arm."""
         if self._pick_ids is None:
@@ -634,7 +771,8 @@ class FlashSACRGB(FlashSACDemo):
             self._pick_ids = torch.cat([train, held])
             self._pick_mode = torch.cat([torch.ones_like(train), arms[held]])  # 0 plain, 1 best, 2 worst
         f, n = feature[self._pick_ids], self.critic_pick_n
-        mean, std = self.actor.get_mean_and_std(f, training=False)
+        fa = f if actor_feature is None else actor_feature[self._pick_ids]
+        mean, std = self.actor.get_mean_and_std(fa, training=False)
         # candidate 0 rides the base exploration noise; the others are redrawn only when it is (same repeat length)
         if self._pick_noise is None or self._pick_noise.shape[:2] != (n, mean.shape[0]) or self._noise_repeat_count == 1:
             self._pick_noise = torch.randn(n, *mean.shape, device=mean.device)
@@ -661,7 +799,7 @@ class FlashSACRGB(FlashSACDemo):
         from .expert_envs import to_policy_space
 
         with torch.no_grad():
-            if self.expert_bc_loss == "weighted_l2":
+            if self.expert_bc_loss != "mse":
                 label = self._teacher_u(obs.select(self.expert_obs_group))
             else:
                 label = to_policy_space(
@@ -675,6 +813,8 @@ class FlashSACRGB(FlashSACDemo):
         """The expert's (heteroscedastic Gaussian, env units) action distribution in the actor's pre-tanh space:
         mean_u = atanh(normalized mean), std_u = normalized std / (1 - mean^2) (first order), floored per dim."""
         pol = self.expert_policy
+        if hasattr(pol, "teacher_u"):
+            return pol.teacher_u(expert_obs, self.expert_action_scale, self.expert_action_bias, self._bc_std_floor)
         pol.distribution.update(pol.mlp(pol.get_latent(expert_obs)))
         m = ((pol.output_mean - self.expert_action_bias) / self.expert_action_scale).clamp(-0.995, 0.995)
         std = pol.output_std / self.expert_action_scale / (1.0 - m * m)
@@ -743,6 +883,7 @@ class FlashSACRGB(FlashSACDemo):
         gamma_n = self.gamma**self.n_steps
         num_updates = self.num_learning_epochs * self.num_mini_batches
         self._audit_calls += 1
+        self._maybe_resync_explorer()
         if self.expert_bc_weight > 0.0 and self.bc_gate_every > 0:
             self._bc_gate_step()
         elif self.expert_bc_weight > 0.0:
@@ -772,24 +913,53 @@ class FlashSACRGB(FlashSACDemo):
             with torch.no_grad():
                 target_all = self._encode(both, self.target_encoder)
             feat, next_feat = online_all.detach().chunk(2, dim=0)
+            actor_feat = actor_next_feat = None
+            if self.actor_encoder is not None:
+                with torch.no_grad():
+                    actor_next_feat = self._encode(both[feat.shape[0]:], self.actor_encoder)
 
             if self.update_step % self.actor_update_period == 0:
                 self._bc_target = obs[BC_GROUP].float() if self._bc_weight_now > 0.0 else None
                 # separate encoder pass for the BC term (compiled backward cannot retain the critic's encoder graph)
-                self._bc_feature = both[: feat.shape[0]] if self.actor_q_encoder or (self._bc_target is not None and self.expert_bc_encoder) else None
-                actor_loss, entropy = self._update_actor(feat, next_feat, feat, actions)
+                if self.actor_encoder is None:
+                    self._bc_feature = both[: feat.shape[0]] if self.actor_q_encoder or (self._bc_target is not None and self.expert_bc_encoder) else None
+                    gc_now = bool(os.environ.get("UWLAB_GRADCHECK")) and self._audit_calls % 25 == 1
+                    if gc_now:
+                        enc = [p for p in self.encoder.parameters() if p.requires_grad]
+                        before = [None if p.grad is None else p.grad.detach().clone() for p in enc]
+                    actor_loss, entropy = self._update_actor(feat, next_feat, feat, actions)
+                    if gc_now:
+                        live = sum(float((p.grad - (0 if b is None else b)).norm()) for p, b in zip(enc, before) if p.grad is not None)
+                        stash = getattr(self, "_bc_encoder_grads", None)
+                        bc = 0.0 if stash is None else sum(float(g.norm()) for g in stash if g is not None)
+                        act = sum(float(p.grad.norm()) for p in self.actor.parameters() if p.grad is not None)
+                        print(f"[gradcheck] call {self._audit_calls} bc_w {self._bc_weight_now:.3f} | encoder grad before actor step "
+                              f"{sum(float(b.norm()) for b in before if b is not None):.3e}, added by actor step {live:.3e} | "
+                              f"stashed BC encoder grad {bc:.3e} | actor grad {act:.3e}", flush=True)
+                else:
+                    self._bc_feature = None
+                    with torch.set_grad_enabled(self.actor_encoder_optimizer is not None):
+                        actor_feat = self._encode(both[: feat.shape[0]], self.actor_encoder)
+                    # "both": wait until the critic update has filled the shared target statistics (empty stats blow the loss up)
+                    use_aux = self.aux_encoder == "actor" or (self.aux_encoder == "both" and self._aux_stats_ready)
+                    self._aux_actor_target = obs[self.aux_group].float() if use_aux else None
+                    actor_loss, entropy = self._update_actor(actor_feat, actor_next_feat, feat, actions)
+                    self._aux_actor_target = None
                 sums["actor"] += actor_loss.item()
                 sums["temperature"] += self._update_temperature(entropy).item()
                 sums["entropy"] += entropy.item()
                 num_actor_updates += 1
+                if self.explorer is not None:
+                    self._update_explorer((feat if actor_feat is None else actor_feat).detach(),
+                                          (next_feat if actor_next_feat is None else actor_next_feat).detach(), feat)
             elif self.lr_schedule_per_update:
                 # actor/temperature schedules advance on every update, so they decay with the critic and encoder
                 self.actor_scheduler.step()
                 self.temperature_scheduler.step()
 
-            aux_target = obs[self.aux_group].float() if self.aux_group else None
+            aux_target = obs[self.aux_group].float() if self.aux_group and self.aux_encoder in ("critic", "both") else None
             sums["critic"] += self._update_critic_rgb(
-                online_all, target_all, next_feat, actions, rewards, terminated, gamma_n, aux_target
+                online_all, target_all, next_feat if actor_next_feat is None else actor_next_feat, actions, rewards, terminated, gamma_n, aux_target
             ).item()
             with torch.no_grad():
                 self._ema_update()
@@ -807,18 +977,28 @@ class FlashSACRGB(FlashSACDemo):
             "entropy": sums["entropy"] / max(num_actor_updates, 1),
         }
         if self.aux_group:
-            losses["aux_state"] = self._aux_loss_sum / num_updates
+            losses["aux_state"] = getattr(self, "_aux_loss_sum", 0.0) / num_updates
             self._aux_loss_sum = 0.0
+        if self.aux_encoder in ("actor", "both"):
+            losses["aux_state_actor"] = self._aux_actor_loss_sum / max(num_actor_updates, 1)
+            self._aux_actor_loss_sum = 0.0
         losses["lr_actor"] = self.actor_optimizer.param_groups[0]["lr"]
         losses["lr_critic"] = self.critic_optimizer.param_groups[0]["lr"]
         losses["alpha"], losses["q_weight"] = self.alpha, self._q_weight()
+        if self.explorer is not None and self._explorer_sums["n"] > 0:
+            n_e = self._explorer_sums["n"]
+            losses["explorer_actor"], losses["explorer_drift"] = self._explorer_sums["loss"] / n_e, self._explorer_sums["drift"] / n_e
+            self._explorer_sums = {"loss": 0.0, "drift": 0.0, "n": 0}
+        if self.caps_temporal_weight > 0.0:
+            losses["caps_temporal"] = self._caps_sum / max(num_actor_updates, 1)
+            self._caps_sum = 0.0
         if self.expert_bc_weight > 0.0:
             losses["expert_bc_weight"] = self._bc_weight_now
             if self.bc_gate_every > 0:
                 losses["expert_bc_gate_success"] = self._bc_gate_last
             losses["expert_bc"] = self._bc_loss_sum / max(num_actor_updates, 1)
             self._bc_loss_sum = 0.0
-            if self.expert_bc_loss == "weighted_l2":
+            if self.expert_bc_loss != "mse":
                 losses["expert_bc_mu"] = self._bc_mu_sum / max(num_actor_updates, 1)
                 losses["expert_bc_sigma"] = self._bc_sigma_sum / max(num_actor_updates, 1)
                 self._bc_mu_sum = self._bc_sigma_sum = 0.0
@@ -833,13 +1013,15 @@ class FlashSACRGB(FlashSACDemo):
     def _update_actor(self, actor_obs, actor_next_obs, critic_obs, actions_batch):
         """The base actor update plus ``expert_bc_weight`` x MSE between the sampled action and the state expert's
         action for the same observation (``self._bc_target``); unchanged without a target."""
-        if self._bc_target is None and not self.actor_eval_bn:
+        if (self._bc_target is None and not self.actor_eval_bn and self.actor_encoder_optimizer is None
+                and self.caps_temporal_weight <= 0.0):
             return super()._update_actor(actor_obs, actor_next_obs, critic_obs, actions_batch)
         with torch.autocast(device_type=self._device_type, dtype=torch.float16, enabled=self.use_amp):
             if self.actor_eval_bn:
                 # every actor term uses the deployed (running-statistics) policy; the statistics track the update batch
-                with torch.no_grad():
-                    self.actor.get_mean_and_std(torch.cat([actor_obs, actor_next_obs], dim=0), training=True)
+                if not self.actor_freeze_bn_stats:
+                    with torch.no_grad():
+                        self.actor.get_mean_and_std(torch.cat([actor_obs, actor_next_obs], dim=0), training=True)
                 grad_obs = self._encode(self._bc_feature, self.encoder) if self.actor_q_encoder else actor_obs
                 actions, log_probs = self._actor_sample(grad_obs, training=False)
             else:
@@ -855,7 +1037,7 @@ class FlashSACRGB(FlashSACDemo):
                 actor_loss = actor_loss + self.actor_bc_alpha * torch.abs(q).mean().detach() * ((actions - actions_batch) ** 2).mean()
             if self._bc_target is None:
                 bc_loss = torch.zeros((), device=self.device)
-            elif self.expert_bc_loss == "weighted_l2":
+            elif self.expert_bc_loss != "mse":
                 # rsl_rl DistillationDAggerWeighted (DEXTRAH-style): teacher-std-weighted L2 norm on the mean + L2 norm on
                 # the std, pre-squash, in the same BatchNorm mode as the SAC term
                 n = actor_obs.shape[0]
@@ -871,9 +1053,10 @@ class FlashSACRGB(FlashSACDemo):
                     for m, v in zip(norms, saved):
                         m.momentum = v
                 t_mu, t_sig = self._bc_target.chunk(2, dim=-1)
-                mu_loss = torch.sqrt(((s_mu[:n].float() - t_mu) ** 2 / t_sig.clamp_min(1e-6) ** 2).sum(-1) + 1e-12).mean()
+                sq = ((s_mu[:n].float() - t_mu) ** 2 / t_sig.clamp_min(1e-6) ** 2).sum(-1)
+                mu_loss = sq.mean() if self.expert_bc_loss == "weighted_mse" else torch.sqrt(sq + 1e-12).mean()
                 sigma_loss = torch.norm(s_sig[:n].float() - t_sig, p=2, dim=-1).mean()
-                bc_loss = mu_loss + sigma_loss
+                bc_loss = mu_loss + self.expert_bc_sigma_weight * sigma_loss
                 self._bc_mu_sum += mu_loss.item()
                 self._bc_sigma_sum += sigma_loss.item()
             elif self.expert_bc_on_mean:
@@ -886,9 +1069,32 @@ class FlashSACRGB(FlashSACDemo):
             else:
                 bc_loss = ((actions.float() - self._bc_target) ** 2).mean()
             actor_loss = actor_loss + self._bc_weight_now * bc_loss
+            if self.caps_temporal_weight > 0.0:
+                # CAPS temporal smoothness of the deployed mean (arm dims) between obs and its n-step successor
+                mu_s = torch.tanh(self.actor.get_mean_and_std(actor_obs, training=False)[0].float())
+                mu_n = torch.tanh(self.actor.get_mean_and_std(actor_next_obs, training=False)[0].float())
+                caps = ((mu_n - mu_s)[:, :6] ** 2).sum(-1).mean()
+                actor_loss = actor_loss + self.caps_temporal_weight * caps
+                self._caps_sum += caps.item()
+            if self._aux_actor_target is not None:
+                # state prediction from the actor encoder's image embedding: trains the actor encoder (+ aux head)
+                t = self._aux_actor_target
+                if self.aux_encoder == "actor":
+                    t = self._aux_normalize(t)
+                else:  # the critic update owns the running statistics
+                    t = (t - self.aux_mean) / (self.aux_m2 / self.aux_count.clamp_min(1.0)).sqrt().clamp_min(1e-4)
+                aux_loss = F.mse_loss(self._actor_aux_head(actor_obs[:, : self.image_embed_dim].float()), t)
+                actor_loss = actor_loss + self.aux_weight * aux_loss
+                self._aux_actor_loss_sum += aux_loss.item()
             entropy = -log_probs.mean()
         self._bc_loss_sum += bc_loss.item()
         self.actor_optimizer.zero_grad(set_to_none=True)
+        if self.actor_encoder_optimizer is not None:
+            self.actor_encoder_optimizer.zero_grad(set_to_none=True)
+        aux_actor = self._aux_actor_target is not None
+        if aux_actor:
+            assert not self.use_amp, "actor-encoder aux does not support use_amp"
+            self._actor_aux_opt.zero_grad(set_to_none=True)
         encoder_params = list(self.encoder.parameters()) if self._bc_feature is not None else []
         for p in encoder_params:
             p.grad = None
@@ -904,7 +1110,16 @@ class FlashSACRGB(FlashSACDemo):
             actor_loss.backward()
             if self.is_multi_gpu:
                 self.reduce_parameters(self.actor_parameters)
+                if self.actor_encoder_optimizer is not None:
+                    self.reduce_parameters(list(self.actor_encoder.parameters()))
+                if aux_actor:
+                    self.reduce_parameters(list(self._actor_aux_head.parameters()))
             self.actor_optimizer.step()
+            if self.actor_encoder_optimizer is not None:
+                self.actor_encoder_optimizer.step()
+            if aux_actor:
+                self._actor_aux_opt.step()
+                self._actor_aux_opt.zero_grad(set_to_none=True)
         if encoder_params:
             # BC encoder gradient joins the critic + aux gradient in this update's single encoder step
             self._bc_encoder_grads = [None if p.grad is None else p.grad.detach().clone() for p in encoder_params]
@@ -933,7 +1148,7 @@ class FlashSACRGB(FlashSACDemo):
         return params
 
     def _rgb_modules(self) -> list[nn.Module]:
-        mods = [self.encoder, self.target_encoder]
+        mods = [self.encoder, self.target_encoder] + ([self.actor_encoder] if self.actor_encoder is not None else [])
         mods += [m for m in (self.aux_head, self.ema_actor, self.ema_encoder) if m is not None]
         return mods
 
@@ -976,6 +1191,8 @@ class FlashSACRGB(FlashSACDemo):
         dist = torch.distributed
         mods = {"actor": self.actor, "temperature": self.temperature, "critic": self.critic.critic,
                 "critic_target": self.critic.critic_target, "encoder": self.encoder, "target_encoder": self.target_encoder}
+        if self.actor_encoder is not None:
+            mods["actor_encoder"] = self.actor_encoder
         if self.aux_head is not None:
             mods["aux_head"] = self.aux_head
         groups = {k: list(m.parameters()) for k, m in mods.items()}
@@ -1009,7 +1226,7 @@ class FlashSACRGB(FlashSACDemo):
 
     @torch.no_grad()
     def _policy_ema_update(self) -> None:
-        for ema, live in ((self.ema_actor, self.actor), (self.ema_encoder, self.encoder)):
+        for ema, live in ((self.ema_actor, self.actor), (self.ema_encoder, self.policy_encoder)):
             torch._foreach_lerp_(list(ema.parameters()), list(live.parameters()), self.policy_ema)
             for e, b in zip(ema.buffers(), live.buffers()):
                 if e.is_floating_point():
@@ -1067,6 +1284,7 @@ class FlashSACRGB(FlashSACDemo):
         critic_loss = -(target_probs.unsqueeze(0) * pred_log_probs).sum(dim=-1).mean()
         loss = critic_loss
         if aux_target is not None:
+            self._aux_stats_ready = True
             image_embed = online_all[: aux_target.shape[0], : self.image_embed_dim]
             aux_loss = F.mse_loss(self.aux_head(image_embed), self._aux_normalize(aux_target))
             loss = critic_loss + self.aux_weight * aux_loss
@@ -1103,12 +1321,16 @@ class FlashSACRGB(FlashSACDemo):
     def train_mode(self) -> None:
         super().train_mode()
         self.encoder.train()
+        if self.actor_encoder is not None:
+            self.actor_encoder.train()
         if self.aux_head is not None:
             self.aux_head.train()
 
     def eval_mode(self) -> None:
         super().eval_mode()
         self.encoder.eval()
+        if self.actor_encoder is not None:
+            self.actor_encoder.eval()
 
     def save(self) -> dict:
         saved = super().save()
@@ -1116,8 +1338,15 @@ class FlashSACRGB(FlashSACDemo):
         if self.aux_head is not None:
             saved["aux_head_state_dict"] = self.aux_head.state_dict()
             saved["aux_optimizer_state_dict"] = self.aux_optimizer.state_dict()
+        if self.aux_encoder == "both":
+            saved["actor_aux_head_state_dict"] = self._actor_aux_head.state_dict()
+            saved["actor_aux_optimizer_state_dict"] = self._actor_aux_opt.state_dict()
             saved["aux_normalizer"] = {"mean": self.aux_mean, "m2": self.aux_m2, "count": self.aux_count}
         saved["target_encoder_state_dict"] = self.target_encoder.state_dict()
+        if self.actor_encoder is not None:
+            saved["actor_encoder_state_dict"] = self.actor_encoder.state_dict()
+            if self.actor_encoder_optimizer is not None:
+                saved["actor_encoder_optimizer_state_dict"] = self.actor_encoder_optimizer.state_dict()
         saved["expert_bc_weight_now"] = self._bc_weight_now
         if self.ema_actor is not None:
             saved["ema_actor_state_dict"] = self.ema_actor.state_dict()
@@ -1125,11 +1354,19 @@ class FlashSACRGB(FlashSACDemo):
         if self.encoder_optimizer is not None:
             saved["encoder_optimizer_state_dict"] = self.encoder_optimizer.state_dict()
             saved["encoder_scheduler_state_dict"] = self.encoder_scheduler.state_dict()
+        if self.explorer is not None:
+            saved["explorer_state_dict"] = self.explorer.state_dict()
+            saved["explorer_optimizer_state_dict"] = self.explorer_optimizer.state_dict()
         return saved
 
     def load(self, loaded_dict: dict, load_cfg: dict | None, strict: bool) -> bool:
         self.encoder.load_state_dict(loaded_dict["encoder_state_dict"], strict=strict)
         self.target_encoder.load_state_dict(loaded_dict["target_encoder_state_dict"], strict=strict)
+        if self.actor_encoder is not None:
+            # a shared-encoder checkpoint starts the actor's encoder as a copy of the loaded one
+            self.actor_encoder.load_state_dict(loaded_dict.get("actor_encoder_state_dict", loaded_dict["encoder_state_dict"]), strict=strict)
+            if self.actor_encoder_optimizer is not None and "actor_encoder_optimizer_state_dict" in loaded_dict:
+                self.actor_encoder_optimizer.load_state_dict(loaded_dict["actor_encoder_optimizer_state_dict"])
         if self.encoder_optimizer is not None and (load_cfg is None or load_cfg.get("optimizer", True)):
             self.encoder_optimizer.load_state_dict(loaded_dict["encoder_optimizer_state_dict"])
             self.encoder_scheduler.load_state_dict(loaded_dict["encoder_scheduler_state_dict"])
@@ -1139,13 +1376,27 @@ class FlashSACRGB(FlashSACDemo):
             self.aux_mean, self.aux_m2, self.aux_count = (norm[k].to(self.device) for k in ("mean", "m2", "count"))
             if load_cfg is None or load_cfg.get("optimizer", True):
                 self.aux_optimizer.load_state_dict(loaded_dict["aux_optimizer_state_dict"])
+        if self.aux_encoder == "both" and "actor_aux_head_state_dict" in loaded_dict:
+            self._actor_aux_head.load_state_dict(loaded_dict["actor_aux_head_state_dict"], strict=strict)
+            self._actor_aux_opt.load_state_dict(loaded_dict["actor_aux_optimizer_state_dict"])
         result = super().load(loaded_dict, load_cfg, strict)
+        if self.explorer is not None:
+            # a checkpoint without an explorer starts it as a copy of the loaded actor
+            self.explorer.load_state_dict(loaded_dict.get("explorer_state_dict", self.actor.state_dict()))
+            if "explorer_optimizer_state_dict" in loaded_dict:
+                self.explorer_optimizer.load_state_dict(loaded_dict["explorer_optimizer_state_dict"])
+        if self.lr_schedule_reset_on_load:
+            # resumed finetune: run this config's LR schedule from step 0 (optimizer moments stay loaded)
+            for sch in (self.actor_scheduler, self.critic_scheduler, self.temperature_scheduler, self.encoder_scheduler):
+                if sch is not None:
+                    sch.last_epoch = -1
+                    sch.step()
         if self.bc_gate_every > 0 and "expert_bc_weight_now" in loaded_dict:
             self._bc_weight_now = min(float(loaded_dict["expert_bc_weight_now"]), self.expert_bc_weight)
         if self.ema_actor is not None:
             # resume the saved average, else start it from the loaded weights
             self.ema_actor.load_state_dict(loaded_dict.get("ema_actor_state_dict", self.actor.state_dict()))
-            self.ema_encoder.load_state_dict(loaded_dict.get("ema_encoder_state_dict", self.encoder.state_dict()))
+            self.ema_encoder.load_state_dict(loaded_dict.get("ema_encoder_state_dict", self.policy_encoder.state_dict()))
         return result
 
     def get_policy(self) -> nn.Module:
@@ -1214,6 +1465,10 @@ class FlashSACRGB(FlashSACDemo):
         critic = FlashSACCritic(
             feature_obs, feature_groups, "critic", 1, num_actions=env.num_actions, **cfg["critic"]
         ).to(device)
+        if alg_cfg.get("actor_critic_norm", "batch") == "layer":
+            n_swapped = use_layer_norm(actor) + use_layer_norm(critic)
+            critic.init_target_networks()
+            print(f"[norm] LayerNorm in place of {n_swapped} BatchNorm layers (actor, critic, target critic)", flush=True)
 
         buffer_class = (
             PerGroupDtypeMemoryEfficientBuffer
@@ -1224,7 +1479,7 @@ class FlashSACRGB(FlashSACDemo):
         store_groups = {image_group, state_group} | ({alg_cfg["aux_group"]} if alg_cfg.get("aux_group") else set())
         if alg_cfg.get("expert_bc_weight", 0.0) > 0.0:
             obs = obs.copy()
-            dims = env.num_actions * (2 if alg_cfg.get("expert_bc_loss", "mse") == "weighted_l2" else 1)
+            dims = env.num_actions * (2 if alg_cfg.get("expert_bc_loss", "mse") != "mse" else 1)
             obs[BC_GROUP] = torch.zeros(obs.batch_size[0], dims, device=obs.device)
             store_groups.add(BC_GROUP)
         replay_buffer = buffer_class(
@@ -1262,7 +1517,7 @@ class _PixelPolicy(nn.Module):
         return self.alg.actor.output_std
 
     def forward(self, obs: TensorDict) -> torch.Tensor:
-        feature = self.alg._encode(obs, self.alg.encoder)
+        feature = self.alg._encode(obs, self.alg.policy_encoder)
         mean, _ = self.alg.actor.get_mean_and_std(feature, training=False)
         return torch.tanh(mean) * self.alg.actor.action_scale + self.alg.actor.action_bias
 
@@ -1305,6 +1560,9 @@ class FlashSACRGBAlgorithmCfg(FlashSACDemoAlgorithmCfg):
     """Aux head: "linear", or "mlp" (two linear layers with ``aux_hidden_dim`` ReLU units)."""
     aux_hidden_dim: int = 256
     aux_weight: float = 1.0
+    aux_encoder: str = "critic"
+    """Which encoder the aux state-prediction loss trains: "critic" (in the critic update) or "actor" (the separate
+    actor encoder, in the actor update; needs actor_encoder=trained)."""
     """Weight of the aux MSE (on running-normalized targets) added to the critic loss; it also trains the encoder."""
     expert_bc_weight: float = 0.0
     expert_bc_weight_final: float = -1.0
@@ -1334,9 +1592,21 @@ class FlashSACRGBAlgorithmCfg(FlashSACDemoAlgorithmCfg):
     critic_pick_n: int = 16
     actor_q_encoder: bool = False
     expert_bc_loss: str = "mse"
-    """"mse" or "weighted_l2": teacher-std-weighted L2 norm on the mean + L2 norm on the std, pre-squash (DEXTRAH-style,
+    """"mse", "weighted_mse" (teacher-std-weighted squared error on the mean) or "weighted_l2": teacher-std-weighted L2 norm on the mean + L2 norm on the std, pre-squash (DEXTRAH-style,
     as rsl_rl DistillationDAggerWeighted); needs an expert with a Gaussian output distribution."""
     expert_bc_std_floor: tuple = (0.05, 0.03, 0.035, 0.06, 0.05, 0.035, 0.33)
+    expert_bc_sigma_weight: float = 1.0
+    actor_lr_scale: float = 1.0
+    actor_freeze_bn_stats: bool = False
+    actor_critic_norm: str = "batch"
+    actor_encoder: str = "shared"
+    """"shared" (one encoder; the actor reads its detached features), or a separate actor encoder, copied from the
+    critic's at construction / load: "frozen" (never trained) or "trained" (by the actor's whole loss: BC + Q + entropy).
+    With a separate encoder BC never reaches the critic's encoder."""
+    """"batch" (FlashSAC) or "layer": LayerNorm in place of every BatchNorm of the actor and the critics."""
+    """With ``actor_eval_bn``: never update the actor's BatchNorm running statistics (keep the checkpoint's)."""
+    """Actor learning rate relative to the critic's (the temperature keeps the critic's)."""
+    """Weight of the std term of ``weighted_l2`` (0 = the entropy controller alone sets the policy std)."""
     """The whole actor loss (-Q + entropy + BC) trains the encoder through the actor's input (False: only BC does). The
     critic's own features stay detached in the actor loss."""
     expert_bc_gate_start: int = 0
@@ -1350,6 +1620,15 @@ class FlashSACRGBAlgorithmCfg(FlashSACDemoAlgorithmCfg):
     critic_entropy_backup: bool = True
     """Entropy term in the critic target (False: plain returns, as RLPD)."""
     expert_bc_encoder: bool = False
+    explorer_env_every: int = 0
+    """Explorer envs: every N-th free (non-expert, non-holdout) env acts with a second actor head trained by the SAC loss
+    alone (no BC), reset to the actor every ``explorer_resync_every`` update calls; its data enters the shared replay."""
+    explorer_resync_every: int = 500
+    """Update calls (one per iteration) between explorer re-syncs to the deployed actor."""
+    lr_schedule_reset_on_load: bool = False
+    """After loading a checkpoint, restart the actor / critic / temperature / encoder LR schedules at step 0."""
+    caps_temporal_weight: float = 0.0
+    """CAPS temporal smoothness: weight x ||tanh mu(s') - tanh mu(s)||^2 (arm dims, s' = the n-step next obs) in the actor loss."""
     lr_schedule_per_update: bool = False
     """Advance the actor and temperature LR schedules on every update (not only on actor updates every
     ``actor_update_period``), so all networks follow the same schedule."""

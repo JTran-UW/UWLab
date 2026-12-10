@@ -83,12 +83,14 @@ class FlashSACDemo(FlashSAC):
         expert_policy_checkpoint: str = "",
         expert_policy_agent: str = "rsl_rl_cfg_entry_point",
         expert_obs_group: str = "policy",
+        expert_env_sample: bool = False,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
         # expert envs (set by expert_envs.attach_expert_envs, which needs the env)
         self.expert_policy_checkpoint, self.expert_policy_agent = expert_policy_checkpoint, expert_policy_agent
         self.expert_obs_group = expert_obs_group
+        self.expert_env_sample = bool(expert_env_sample)
         self.expert_policy = self.expert_env_ids = None
         self.expert_clip_fraction = 0.0
         assert 0.0 <= expert_ratio < 1.0, f"expert_ratio must be in [0, 1), got {expert_ratio}"
@@ -135,12 +137,18 @@ class FlashSACDemo(FlashSAC):
         """Overwrite the expert envs' actions with the expert's (deterministic, no exploration noise) in the
         policy's [-1, 1] space and record them as the executed actions; a no-op for obs without the expert group
         (e.g. FlashSACRGB's encoded features)."""
-        if self.expert_policy is None or self.expert_obs_group not in obs.keys():
+        if self.expert_policy is None or self.expert_obs_group not in obs.keys() or self.expert_env_ids.numel() == 0:
             return actions
         from .expert_envs import to_policy_space
 
         with torch.no_grad():
-            env_actions = self.expert_policy(obs.select(self.expert_obs_group)[self.expert_env_ids])
+            expert_obs = obs.select(self.expert_obs_group)[self.expert_env_ids]
+            if self.expert_env_sample:
+                pol = self.expert_policy
+                pol.distribution.update(pol.mlp(pol.get_latent(expert_obs)))
+                env_actions = pol.output_mean + pol.output_std * torch.randn_like(pol.output_mean)
+            else:
+                env_actions = self.expert_policy(expert_obs)
             expert_actions = to_policy_space(env_actions, self.expert_action_scale, self.expert_action_bias)
             unclipped = (env_actions - self.expert_action_bias) / self.expert_action_scale
             self.expert_clip_fraction = (unclipped != expert_actions).float().mean()  # tensor: no per-step sync
@@ -205,3 +213,6 @@ class FlashSACDemoAlgorithmCfg(FlashSACAlgorithmCfg):
 
     expert_obs_group: str = "policy"
     """Obs group the expert reads (privileged state; never stored in the replay buffer)."""
+
+    expert_env_sample: bool = False
+    """Expert envs execute a sample of the expert's Gaussian instead of its mean (heteroscedastic rsl_rl experts)."""

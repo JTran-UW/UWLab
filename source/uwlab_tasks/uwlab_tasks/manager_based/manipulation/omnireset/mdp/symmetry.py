@@ -40,7 +40,10 @@ def read_symmetry(metadata: dict) -> dict | None:
     order = int(sym.get("order", 1))
     if order < 1:
         raise NotImplementedError("symmetry.order must be >= 1 (continuous symmetry, order 0, is not supported yet)")
-    return {"axis": [a / norm for a in axis], "order": order, "flip": bool(sym.get("flip", False))}
+    flip = bool(sym.get("flip", False))
+    if order == 1 and not flip:
+        return None  # trivial group: same as declaring no symmetry
+    return {"axis": [a / norm for a in axis], "order": order, "flip": flip}
 
 
 def _axes(sym: dict) -> tuple[torch.Tensor, torch.Tensor]:

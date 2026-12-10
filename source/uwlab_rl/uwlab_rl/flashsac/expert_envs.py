@@ -60,11 +60,27 @@ def attach_expert_envs(runner, env, task: str, device: str) -> None:
     term = env.unwrapped.event_manager.get_term_cfg("reset_from_reset_states").func
     mask = getattr(term, "expert_mask", None)
     if mask is None or not bool(mask.any()):
-        raise ValueError("expert_policy_checkpoint needs reset_from_reset_states.params.expert_env_every > 0")
-    policy = load_expert_policy(env, task, alg.expert_policy_agent, checkpoint, device)
+        if getattr(alg, "expert_bc_weight", 0.0) <= 0.0:
+            raise ValueError("expert_policy_checkpoint needs reset_from_reset_states.params.expert_env_every > 0")
+        # BC labels only: the expert labels every env's obs but drives none
+        mask = torch.zeros(env.unwrapped.num_envs, dtype=torch.bool, device=env.unwrapped.device)
+    from .yanda_teacher import FlashSACBCTeacher, is_flashsac_bc_checkpoint
+
+    if is_flashsac_bc_checkpoint(checkpoint):
+        policy = FlashSACBCTeacher(checkpoint, alg.expert_obs_group, device)
+    else:
+        policy = load_expert_policy(env, task, alg.expert_policy_agent, checkpoint, device)
     alg.set_expert_envs(policy, mask.nonzero().flatten(), env.action_scale, env.action_bias)
+    if getattr(alg, "critic_pick_every", 0) > 1 and hasattr(term, "set_bon_every"):
+        term.set_bon_every(alg.critic_pick_every)
     arms = getattr(term, "holdout_arm", None)
     if arms is not None and bool((arms >= 0).any()):
         alg.set_holdout_arms(arms)
     print(f"[expert_envs] {int(mask.sum())}/{mask.numel()} envs execute {checkpoint} ({alg.expert_obs_group} obs)",
           flush=True)
+    ids = alg.set_explorer_envs(mask.numel()) if hasattr(alg, "set_explorer_envs") else None
+    if ids is not None:
+        if hasattr(term, "set_explorer_ids"):
+            term.set_explorer_ids(ids)
+        print(f"[explorer] {ids.numel()}/{mask.numel()} envs act with the explorer actor (resync every "
+              f"{alg.explorer_resync_every} update calls)", flush=True)

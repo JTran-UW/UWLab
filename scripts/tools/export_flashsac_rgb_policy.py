@@ -136,6 +136,8 @@ def main(env_cfg, agent_cfg):
     if args_cli.use_ema:
         ckpt = torch.load(args_cli.checkpoint, map_location=agent_cfg.device, weights_only=False)
         _plain(alg.actor).load_state_dict(ckpt["ema_actor_state_dict"])
+        if getattr(alg, "actor_encoder", None) is not None:
+            raise ValueError("--use_ema has no EMA of the separate actor encoder")
         _plain(alg.encoder).load_state_dict(ckpt["ema_encoder_state_dict"])
     img_g, st_g = alg.image_group, alg.state_group
     front, front_spec, tok_g = None, None, None
@@ -146,7 +148,7 @@ def main(env_cfg, agent_cfg):
         front_spec = {"type": "frozen DINOv3 (timm)", "model_path": tok_term.params["model_path"], "mode": mode,
                       "split_block": split, "tokens_group": img_g, "note": "run inside policy_ts.pt; input is the raw image"}
         tok_g, img_g = img_g, "image"
-    policy = ExportedPolicy(_plain(alg.encoder), _plain(alg.actor), front).eval()
+    policy = ExportedPolicy(_plain(alg.policy_encoder), _plain(alg.actor), front).eval()
     os.makedirs(args_cli.out_dir, exist_ok=True)
 
     # sim rollout with the original modules (eval mode, deterministic)

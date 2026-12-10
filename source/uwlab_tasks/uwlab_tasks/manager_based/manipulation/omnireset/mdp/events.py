@@ -1189,6 +1189,8 @@ class MultiResetManager(ManagerTermBase):
                     self.split_success[f"holdout_{name}_env"] = RollingMean(int((self.holdout_arm == k).sum()), self.device)
         if self.split_success and bool(self.sgs_monitor.any()):  # uniform-reset policy envs: unbiased under SGS
             self.split_success["monitor_env"] = RollingMean(int(self.sgs_monitor.sum()), self.device)
+        self.bon_mask = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self.explorer_mask = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
 
         # visited states: policy-env states captured every step (capture_visited) as reset targets for expert envs
         vcfg = dict(cfg.params.get("visited") or {})
@@ -1351,6 +1353,28 @@ class MultiResetManager(ManagerTermBase):
         self.visited_reset_rate.push((src == 1).float())
         self.last_log["visited/reset_frac"] = self.visited_reset_rate.mean()
 
+    def set_bon_every(self, every: int) -> None:
+        """Training envs that act best-of-N (FlashSACRGB ``critic_pick_every``): success is logged for them and for the
+        plain-acting training envs separately."""
+        free = (~self.expert_mask & (self.holdout_arm < 0)).nonzero().flatten()
+        self.bon_mask[:] = False
+        self.bon_mask[free[every // 2 :: every]] = True
+        if self.split_success and every > 1:
+            self.split_success["bon_env"] = RollingMean(int(self.bon_mask.sum()), self.device)
+            self.split_success["plain_env"] = RollingMean(int(len(free) - int(self.bon_mask.sum())), self.device)
+
+    def set_explorer_ids(self, ids: torch.Tensor) -> None:
+        """Training envs driven by FlashSACRGB's explorer actor: logged as ``explorer_env`` and kept out of the
+        policy / plain groups."""
+        self.explorer_mask[:] = False
+        self.explorer_mask[ids.to(self.device)] = True
+        if self.split_success:
+            policy = ~self.expert_mask & (self.holdout_arm < 0) & ~self.explorer_mask
+            self.split_success["explorer_env"] = RollingMean(int(self.explorer_mask.sum()), self.device)
+            self.split_success["policy_env"] = RollingMean(int(policy.sum()), self.device)
+            if "plain_env" in self.split_success:
+                self.split_success["plain_env"] = RollingMean(int((policy & ~self.bon_mask).sum()), self.device)
+
     def _log_split_success(self, env_ids: torch.Tensor) -> None:
         """End-of-episode success of the policy envs, the expert envs and (with SGS) the uniform-reset monitor envs,
         each a rolling mean over its last (number of envs in the group) finished episodes. Reads the task_command metric the env logs as
@@ -1361,11 +1385,17 @@ class MultiResetManager(ManagerTermBase):
         is_expert = self.expert_mask[env_ids]
         log = {}
         arm = self.holdout_arm[env_ids]
-        groups = [("policy_env", finished & ~is_expert & (arm < 0)), ("expert_env", finished & is_expert)]
+        expl = self.explorer_mask[env_ids]
+        groups = [("policy_env", finished & ~is_expert & (arm < 0) & ~expl), ("expert_env", finished & is_expert)]
+        if "explorer_env" in self.split_success:
+            groups.append(("explorer_env", finished & expl))
         groups += [(f"holdout_{n}_env", finished & (arm == k)) for k, n in enumerate(("plain", "best", "worst"))
                    if f"holdout_{n}_env" in self.split_success]
         if "monitor_env" in self.split_success:
             groups.append(("monitor_env", finished & self.sgs_monitor[env_ids]))
+        if "bon_env" in self.split_success:
+            bon = self.bon_mask[env_ids]
+            groups += [("bon_env", finished & bon), ("plain_env", finished & ~is_expert & (arm < 0) & ~bon & ~expl)]
         for name, sel in groups:
             rolling = self.split_success[name]
             rolling.push(values[sel])
