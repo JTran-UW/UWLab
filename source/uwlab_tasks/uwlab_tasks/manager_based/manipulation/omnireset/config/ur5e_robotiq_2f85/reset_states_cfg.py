@@ -19,7 +19,7 @@ from isaaclab.utils import configclass
 from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR
 from isaaclab_physx.physics import PhysxCfg
 
-from uwlab_assets import UWLAB_CLOUD_ASSETS_DIR
+from uwlab_assets import UWLAB_CLOUD_ASSETS_DIR, UWLAB_JTRAN_ASSETS_DIR
 from uwlab_assets.robots.ur5e_robotiq_gripper import IMPLICIT_UR5E_ROBOTIQ_2F85
 
 from uwlab_tasks.manager_based.manipulation.omnireset.config.ur5e_robotiq_2f85.actions import (
@@ -489,10 +489,16 @@ def make_receptive_object(usd_path: str):
 
 variants = {
     "scene.insertive_object": {
-        "fbleg": make_insertive_object(f"{UWLAB_CLOUD_ASSETS_DIR}/Props/FurnitureBench/SquareLeg/square_leg.usd"),
+        "fbleg": make_insertive_object(f"{UWLAB_JTRAN_ASSETS_DIR}/Props/FurnitureBench/SquareLeg/square_leg.usd"),
         "fbdrawerbottom": make_insertive_object(
-            f"{UWLAB_CLOUD_ASSETS_DIR}/Props/FurnitureBench/DrawerBottom/drawer_bottom.usd"
+            f"{UWLAB_JTRAN_ASSETS_DIR}/Props/FurnitureBench/DrawerBottom/drawer_bottom.usd"
         ),
+        "fbroundleg": make_insertive_object(f"{UWLAB_JTRAN_ASSETS_DIR}/Props/FurnitureBench/RoundLeg/round_leg.usd"),
+        "fbroundbase": make_insertive_object(f"{UWLAB_JTRAN_ASSETS_DIR}/Props/FurnitureBench/RoundBase/round_base.usd"),
+        "fblampbulb": make_insertive_object(f"{UWLAB_JTRAN_ASSETS_DIR}/Props/FurnitureBench/LampBulb/lamp_bulb.usd"),
+        "fblamphood": make_insertive_object(f"{UWLAB_JTRAN_ASSETS_DIR}/Props/FurnitureBench/LampHood/lamp_hood.usd"),
+        "fbdeskleg": make_insertive_object(f"{UWLAB_JTRAN_ASSETS_DIR}/Props/FurnitureBench/DeskLeg/desk_leg.usd"),
+        "fbstoolleg": make_insertive_object(f"{UWLAB_JTRAN_ASSETS_DIR}/Props/FurnitureBench/StoolLeg/stool_leg.usd"),
         "peg": make_insertive_object(f"{UWLAB_CLOUD_ASSETS_DIR}/Props/Custom/Peg/peg.usd"),
         "cupcake": make_insertive_object(f"{UWLAB_CLOUD_ASSETS_DIR}/Props/Custom/CupCake/cupcake.usd"),
         "cube": make_insertive_object(f"{UWLAB_CLOUD_ASSETS_DIR}/Props/Custom/InsertiveCube/insertive_cube.usd"),
@@ -503,6 +509,18 @@ variants = {
             f"{UWLAB_CLOUD_ASSETS_DIR}/Props/FurnitureBench/SquareTableTop/square_table_top.usd"
         ),
         "fbdrawerbox": make_receptive_object(f"{UWLAB_CLOUD_ASSETS_DIR}/Props/FurnitureBench/DrawerBox/drawer_box.usd"),
+        "fbroundtop": make_receptive_object(
+            f"{UWLAB_JTRAN_ASSETS_DIR}/Props/FurnitureBench/RoundTableTop/round_table_top.usd"
+        ),
+        "fbroundtopleg": make_receptive_object(
+            f"{UWLAB_JTRAN_ASSETS_DIR}/Props/FurnitureBench/RoundTableTopLeg/round_table_top_leg.usd"
+        ),
+        "fblampbase": make_receptive_object(f"{UWLAB_JTRAN_ASSETS_DIR}/Props/FurnitureBench/LampBase/lamp_base.usd"),
+        "fblampbasebulb": make_receptive_object(
+            f"{UWLAB_JTRAN_ASSETS_DIR}/Props/FurnitureBench/LampBaseBulb/lamp_base_bulb.usd"
+        ),
+        "fbdesktop": make_receptive_object(f"{UWLAB_JTRAN_ASSETS_DIR}/Props/FurnitureBench/DeskTop/desk_top.usd"),
+        "fbstoolseat": make_receptive_object(f"{UWLAB_JTRAN_ASSETS_DIR}/Props/FurnitureBench/StoolSeat/stool_seat.usd"),
         "peghole": make_receptive_object(f"{UWLAB_CLOUD_ASSETS_DIR}/Props/Custom/PegHole/peg_hole.usd"),
         "plate": make_receptive_object(f"{UWLAB_CLOUD_ASSETS_DIR}/Props/Custom/Plate/plate.usd"),
         "cube": make_receptive_object(f"{UWLAB_CLOUD_ASSETS_DIR}/Props/Custom/ReceptiveCube/receptive_cube.usd"),

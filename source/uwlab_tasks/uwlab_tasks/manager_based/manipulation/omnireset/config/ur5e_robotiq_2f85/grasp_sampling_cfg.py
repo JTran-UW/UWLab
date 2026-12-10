@@ -19,7 +19,7 @@ from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR
 from isaaclab_physx.physics import PhysxCfg
 
 import uwlab_assets.robots.ur5e_robotiq_gripper as ur5e_robotiq_gripper
-from uwlab_assets import UWLAB_CLOUD_ASSETS_DIR
+from uwlab_assets import UWLAB_CLOUD_ASSETS_DIR, UWLAB_JTRAN_ASSETS_DIR
 
 from ... import mdp as task_mdp
 
@@ -170,8 +170,14 @@ def make_object(usd_path: str):
 
 variants = {
     "scene.object": {
-        "fbleg": make_object(f"{UWLAB_CLOUD_ASSETS_DIR}/Props/FurnitureBench/SquareLeg/square_leg.usd"),
-        "fbdrawerbottom": make_object(f"{UWLAB_CLOUD_ASSETS_DIR}/Props/FurnitureBench/DrawerBottom/drawer_bottom.usd"),
+        "fbleg": make_object(f"{UWLAB_JTRAN_ASSETS_DIR}/Props/FurnitureBench/SquareLeg/square_leg.usd"),
+        "fbdrawerbottom": make_object(f"{UWLAB_JTRAN_ASSETS_DIR}/Props/FurnitureBench/DrawerBottom/drawer_bottom.usd"),
+        "fbroundleg": make_object(f"{UWLAB_JTRAN_ASSETS_DIR}/Props/FurnitureBench/RoundLeg/round_leg.usd"),
+        "fbroundbase": make_object(f"{UWLAB_JTRAN_ASSETS_DIR}/Props/FurnitureBench/RoundBase/round_base.usd"),
+        "fblampbulb": make_object(f"{UWLAB_JTRAN_ASSETS_DIR}/Props/FurnitureBench/LampBulb/lamp_bulb.usd"),
+        "fblamphood": make_object(f"{UWLAB_JTRAN_ASSETS_DIR}/Props/FurnitureBench/LampHood/lamp_hood.usd"),
+        "fbdeskleg": make_object(f"{UWLAB_JTRAN_ASSETS_DIR}/Props/FurnitureBench/DeskLeg/desk_leg.usd"),
+        "fbstoolleg": make_object(f"{UWLAB_JTRAN_ASSETS_DIR}/Props/FurnitureBench/StoolLeg/stool_leg.usd"),
         "peg": make_object(f"{UWLAB_CLOUD_ASSETS_DIR}/Props/Custom/Peg/peg.usd"),
         "cupcake": make_object(f"{UWLAB_CLOUD_ASSETS_DIR}/Props/Custom/CupCake/cupcake.usd"),
         "cube": make_object(f"{UWLAB_CLOUD_ASSETS_DIR}/Props/Custom/InsertiveCube/insertive_cube.usd"),
