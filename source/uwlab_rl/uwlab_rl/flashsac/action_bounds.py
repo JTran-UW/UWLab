@@ -10,8 +10,6 @@ from __future__ import annotations
 import torch
 from collections.abc import Sequence
 
-from uwlab_rl.env_guards import apply_newton_env_guards
-
 
 def make_flashsac_env(env, wrapper_cls, clip_actions, action_bound: str, action_bound_scale: float | Sequence[float]):
     """Wrap ``env``; a sequence ``action_bound_scale`` sets one ``action_bound="scalar"`` half-width per action dim.
@@ -34,5 +32,4 @@ def make_flashsac_env(env, wrapper_cls, clip_actions, action_bound: str, action_
         wrapped.action_bias = torch.zeros_like(scale)
         wrapped.unwrapped._action_scale = scale
         print(f"[flashsac] per-dimension action bounds: {scale.tolist()}", flush=True)
-    apply_newton_env_guards(wrapped)
     return wrapped

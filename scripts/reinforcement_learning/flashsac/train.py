@@ -50,8 +50,6 @@ parser.add_argument(
     "--save_replay", action="store_true", default=False,
     help="Save the online replay buffer next to every checkpoint (replay_latest.pt) and restore it on --resume_path.",
 )
-parser.add_argument("--num_eval_envs", type=int, default=0,
-                    help="The last K of --num_envs envs run the current policy's mean action (never stored); prints [eval] success.")
 parser.add_argument(
     "--reset_lr_schedule", action="store_true", default=False,
     help="With --resume_path: restart every LR schedule from step 0 (optimizer moments are kept).",
@@ -107,40 +105,6 @@ torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
 torch.backends.cudnn.benchmark = True
 torch.set_float32_matmul_precision("high")
-
-
-def _install_eval_tracker(env, k: int) -> None:
-    """Per-env success (aligned on a non-terminating step) printed when episodes end: [eval] for the
-    last k (deterministic) envs, [train_success] for the training envs."""
-    base = env.unwrapped
-    cmd = base.command_manager.get_term("task_command")
-    n_train = base.num_envs - k
-    succ = torch.zeros(base.num_envs, dtype=torch.bool, device=base.device)
-    state = {"train_eps": 0, "eval_buf": []}
-    orig_step = env.step
-
-    def step(actions):
-        obs, rew, dones, extras = orig_step(actions)
-        term = dones.bool().to(base.device)
-        succ.logical_or_(cmd.orientation_aligned & cmd.position_aligned & ~term)
-        if term.any():
-            tr, ev = term.clone(), term.clone()
-            tr[n_train:] = False
-            ev[:n_train] = False
-            if tr.any():
-                state["train_eps"] += int(tr.sum())
-                print(f"[train_success] train_episode={state['train_eps']} success={float(succ[tr].float().mean()):.4f}", flush=True)
-            if ev.any():
-                state["eval_buf"].append(succ[ev].float())
-                done_eval = torch.cat(state["eval_buf"])
-                if done_eval.numel() >= k:
-                    print(f"[eval] train_episode={state['train_eps']} det_success={float(done_eval.mean()):.4f} "
-                          f"n={done_eval.numel()}", flush=True)
-                    state["eval_buf"] = []
-            succ[term] = False
-        return obs, rew, dones, extras
-
-    env.step = step
 
 
 @hydra_task_config(args_cli.task, args_cli.agent)
@@ -206,9 +170,6 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: FlashSACRunnerCfg):
         env, FlashSACVecEnvWrapper, agent_cfg.clip_actions, agent_cfg.action_bound, agent_cfg.action_bound_scale
     )
 
-    if args_cli.num_eval_envs > 0:
-        agent_cfg.algorithm.num_eval_envs = args_cli.num_eval_envs
-        _install_eval_tracker(env, args_cli.num_eval_envs)
     runner = OffPolicyRunner(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
     runner.add_git_repo_to_log(__file__)
     if args_cli.no_random_warmup:
@@ -243,9 +204,6 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: FlashSACRunnerCfg):
                 print(f"[INFO] {name} reset to step 0: lr {sched._last_lr}")
     # expert envs: a state expert drives the reset event's expert_env_every subset (agent.algorithm.expert_policy_checkpoint)
     attach_expert_envs(runner, env, args_cli.task, agent_cfg.device)
-    if hasattr(runner.alg, "replay_audit_dir"):
-        runner.alg.replay_audit_dir = os.path.join(log_dir, "replay_audit")
-        runner.alg._audit_num_envs = env.num_envs
 
     dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
     dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)

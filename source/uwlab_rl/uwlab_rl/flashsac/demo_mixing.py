@@ -38,7 +38,7 @@ class ExpertBuffer:
         meta = data.get("metadata", {})
         for key, want in (("n_step", n_step), ("gamma", gamma)):
             assert meta.get(key) == want, f"expert buffer {path}: {key} {meta.get(key)!r} != run's {want!r}"
-        # the buffer may hold more groups than the run needs (as UWLab-real-world-rl)
+        # the buffer may hold more groups than the run needs
         missing = set(groups) - set(meta.get("obs_groups", []))
         assert (
             not missing

@@ -9,7 +9,7 @@ from isaaclab_tasks.utils import preset
 
 from uwlab_rl.flashsac import FlashSACRGBAlgorithmCfg
 
-# per action dim: the Newton symmetric PPO expert's p99 |action| (x y z rx ry rz gripper), so ~1% of it clips
+# per action dim: the symmetric PPO state expert's p99 |action| (x y z rx ry rz gripper), so ~1% of it clips
 EXPERT_P99_ACTION_BOUNDS = (4.77, 8.78, 8.01, 12.78, 14.39, 9.16, 8.89)
 # the same for the sysid-finetuned PPO expert (model_2500) under the eval OSC action of the max-sysid tasks
 SYSID_EXPERT_P99_ACTION_BOUNDS = (17.04, 16.88, 27.88, 16.03, 20.52, 6.46, 11.53)
@@ -78,10 +78,8 @@ class OmniReset_FlashSACRGB4096RunnerCfg(OmniReset_FlashSACRGBRunnerCfg):
     """Best vision recipe (2026-10-22 sweep ``fsac_rgb_g_b1024_u16_s1``, ~97% full-reset success in ~1.1 h on one L40):
     the RGB recipe at 4096 envs with a 1.31M replay buffer; batch 1024, 16 updates per 4096-env iteration.
 
-    Run with ``--num_envs 4096 --enable_cameras presets=newton_mjwarp,newton_renderer
-    env.sim.physics.solver_cfg.njmax=400 env.scene.insertive_object=peg env.scene.receptive_object=peghole
-    env.scene.front_camera.spawn.focal_length=26.4`` and
-    ``agent.algorithm.expert_buffer_path=<omnireset_newton_symppo_flashsac_rgb.pt>``.
+    Run with ``--num_envs 4096 --enable_cameras`` and ``agent.algorithm.expert_buffer_path=<expert buffer .pt>`` (from
+    ``scripts/tools/collect_flashsac_expert_buffer.py``).
     """
 
     def __post_init__(self):
@@ -137,5 +135,4 @@ class OmniReset_FlashSACVisionRunnerCfg(OmniReset_FlashSACRGB4096SysidAuxRunnerC
         alg.image_aug = preset(default=True, dino_map=False)  # dino_map: augmented in the env, before DINO
         alg.aux_head, alg.aux_weight = "mlp", 0.1
         alg.map_queries = 8
-        alg.replay_audit_every = preset(default=alg.replay_audit_every, dino_map=0)
         alg.replay_buffer_size = preset(default=alg.replay_buffer_size, dino_map=300_000)
