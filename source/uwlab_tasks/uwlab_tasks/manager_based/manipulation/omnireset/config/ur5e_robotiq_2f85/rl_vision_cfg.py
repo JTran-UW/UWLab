@@ -202,19 +202,6 @@ class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACCfg(Ur5eRobotiq2f85RelCartesia
         self.commands.task_command.symmetric_success = True
 
 
-@configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACFinetuneCfg(Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACCfg):
-    """Sysid finetune of the pixel FlashSAC policy at the final Stage-2 setting from the start (no ADR / curriculum):
-    explicit arm actuator, the eval OSC action (end-of-curriculum scales and gains), fixed full-range sysid + delay and
-    OSC-gain randomization (``FinetuneEvalEventCfg`` terms), all four reset types."""
-
-    actions: Ur5eRobotiq2f85RelativeOSCEvalAction = Ur5eRobotiq2f85RelativeOSCEvalAction()
-
-    def __post_init__(self):
-        super().__post_init__()
-        apply_max_sysid(self)
-
-
 def apply_max_sysid(cfg) -> None:
     """Final Stage-2 dynamics without a curriculum: explicit arm actuator + fixed full-range sysid/delay and OSC-gain
     randomization. Pair with the eval OSC action (``Ur5eRobotiq2f85RelativeOSCEvalAction``)."""
@@ -224,9 +211,7 @@ def apply_max_sysid(cfg) -> None:
     cfg.events.randomize_osc_gains = fixed.randomize_osc_gains
 
 
-DINO_RES = 112
 DINO3_RES = 128
-DINO_MODEL_DIR = "/workspace/uwlab/checkpoints/dinov2"
 DINO3_MODEL_DIR = "/workspace/uwlab/checkpoints/dinov3"
 TIMM_DIR = os.environ.get("UWLAB_TIMM_DIR", "/workspace/uwlab/_timm")
 
@@ -401,43 +386,6 @@ class VisionDinoTokensObsCfg(ObsGroup):
         self.concatenate_terms = True
 
 
-@configclass
-class VisionDinoObsCfg(ObsGroup):
-    features = ObsTerm(
-        func=dino_features,
-        params={
-            "sensor_cfgs": [SceneEntityCfg("front_camera"), SceneEntityCfg("wrist_camera")],
-            "model_path": f"{DINO_MODEL_DIR}/small",
-            "pool_grid": 2,
-        },
-    )
-
-    def __post_init__(self):
-        self.enable_corruption = False
-        self.concatenate_terms = True
-
-
-@configclass
-class VisionDinoObservationsCfg(VisionSymObservationsCfg):
-    camera: VisionImageObsCfg | None = None
-    dino: VisionDinoObsCfg = VisionDinoObsCfg()
-
-
-@configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionDinoCfg(Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACCfg):
-    """Vision-FlashSAC with frozen DINOv2 features instead of pixels: RGB 112x112 front + wrist cameras -> ``dino``,
-    plus ``vision_state`` with a 3-frame history (75-D)."""
-
-    observations: VisionDinoObservationsCfg = VisionDinoObservationsCfg()
-
-    def __post_init__(self):
-        super().__post_init__()
-        for cam in (self.scene.front_camera, self.scene.wrist_camera):
-            cam.height = cam.width = DINO_RES
-        for term in ("prev_actions", "joint_pos", "end_effector_pose"):
-            getattr(self.observations.vision_state, term).history_length = 3
-
-
 class randomize_camera_world_pose(ManagerTermBase):
     """Camera pose jitter through the sensor (``Camera.set_world_poses``), which every renderer sees: the USD-prim edit of
     ``randomize_tiled_cameras`` never reaches Newton Warp, whose static cameras render from the pose cached at startup.
@@ -530,31 +478,7 @@ class offset_newton_visual_shapes(ManagerTermBase):
         self._done = True
 
 
-@configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionDino3Cfg(Ur5eRobotiq2f85RelCartesianOSCVisionDinoCfg):
-    """The DINO task with RGB 128x128 cameras and a timm DINOv3 backbone (ViT-S/16 by default; 8x8 patches)."""
-
-    def __post_init__(self):
-        super().__post_init__()
-        for cam in (self.scene.front_camera, self.scene.wrist_camera):
-            cam.height = cam.width = DINO3_RES
-        self.observations.dino.features.params["backend"] = "timm"
-        self.observations.dino.features.params["model_path"] = f"{DINO3_MODEL_DIR}/vit_small_patch16_dinov3.lvd1689m"
-
-
-@configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionDino3FinetuneCfg(Ur5eRobotiq2f85RelCartesianOSCVisionDino3Cfg):
-    """The DINOv3 task at max sysid (see ``Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACFinetuneCfg``)."""
-
-    actions: Ur5eRobotiq2f85RelativeOSCEvalAction = Ur5eRobotiq2f85RelativeOSCEvalAction()
-
-    def __post_init__(self):
-        super().__post_init__()
-        apply_max_sysid(self)
-
-
 WRIST_SIDE = ("side_camera", "wrist_camera")
-WRIST_SIDE_FRONT = ("front_camera", "side_camera", "wrist_camera")
 
 
 def use_cameras(cfg, names: tuple[str, ...]) -> None:
@@ -578,39 +502,6 @@ class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideCfg(Ur5eRobotiq2f85Re
     def __post_init__(self):
         super().__post_init__()
         use_cameras(self, WRIST_SIDE)
-
-
-@configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideFrontCfg(Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACCfg):
-    """Pixel FlashSAC task on the unzoomed front + side + wrist cameras."""
-
-    scene: Vision3CamSceneCfg = Vision3CamSceneCfg(num_envs=1024, env_spacing=1.5)
-
-    def __post_init__(self):
-        super().__post_init__()
-        use_cameras(self, WRIST_SIDE_FRONT)
-
-
-@configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionDino3WristSideCfg(Ur5eRobotiq2f85RelCartesianOSCVisionDino3Cfg):
-    """DINOv3 task on the side + wrist cameras (no front camera)."""
-
-    scene: Vision3CamSceneCfg = Vision3CamSceneCfg(num_envs=1024, env_spacing=1.5)
-
-    def __post_init__(self):
-        super().__post_init__()
-        use_cameras(self, WRIST_SIDE)
-
-
-@configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionDino3WristSideFrontCfg(Ur5eRobotiq2f85RelCartesianOSCVisionDino3Cfg):
-    """DINOv3 task on the unzoomed front + side + wrist cameras."""
-
-    scene: Vision3CamSceneCfg = Vision3CamSceneCfg(num_envs=1024, env_spacing=1.5)
-
-    def __post_init__(self):
-        super().__post_init__()
-        use_cameras(self, WRIST_SIDE_FRONT)
 
 
 @configclass
@@ -653,17 +544,6 @@ class VisionAuxStateObsCfg(ObsGroup):
 @configclass
 class VisionFlashSACAuxObservationsCfg(VisionFlashSACObservationsCfg):
     aux_state: VisionAuxStateObsCfg = VisionAuxStateObsCfg()
-
-
-@configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidRGBCfg(
-    Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidCfg
-):
-    """The side + wrist max-sysid pixel task with RGB instead of grayscale cameras (6 image channels)."""
-
-    def __post_init__(self):
-        super().__post_init__()
-        self.observations.image.image.func = stacked_rgb_image
 
 
 @configclass

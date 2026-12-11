@@ -98,19 +98,6 @@ class OmniReset_FlashSACStateRunnerCfg(FlashSACStateBaseRunnerCfg):
 
 
 @configclass
-class OmniReset_FlashSACDinoRunnerCfg(OmniReset_FlashSACStateRunnerCfg):
-    """The state recipe on frozen DINOv2 camera features + 3-frame ``vision_state``; 4096 envs, 1.31M fp16 buffer."""
-
-    experiment_name = "ur5e_robotiq_2f85_omnireset_flashsac_dino"
-    obs_groups = {"actor": ["dino", "vision_state"], "critic": ["dino", "vision_state"]}
-
-    def __post_init__(self):
-        super().__post_init__()
-        self.algorithm.replay_buffer_size = 1_310_720
-        self.algorithm.buffer_obs_dtype = "float16"
-
-
-@configclass
 class OmniReset_FlashSACRGBRunnerCfg(FlashSACRGBBaseRunnerCfg):
     """The FlashSAC-RGB recipe with the state control's changes: gamma 0.99, 5% expert demos, per-dim bounds.
 
@@ -149,13 +136,6 @@ class OmniReset_FlashSACRGB4096RunnerCfg(OmniReset_FlashSACRGBRunnerCfg):
 @configclass
 class OmniReset_FlashSACRGB4096SysidRunnerCfg(OmniReset_FlashSACRGB4096RunnerCfg):
     """The 4096-env pixel recipe at max sysid: action bounds from the sysid-finetuned expert."""
-
-    action_bound_scale = SYSID_EXPERT_P99_ACTION_BOUNDS
-
-
-@configclass
-class OmniReset_FlashSACDinoSysidRunnerCfg(OmniReset_FlashSACDinoRunnerCfg):
-    """The DINO recipe at max sysid: action bounds from the sysid-finetuned expert."""
 
     action_bound_scale = SYSID_EXPERT_P99_ACTION_BOUNDS
 
