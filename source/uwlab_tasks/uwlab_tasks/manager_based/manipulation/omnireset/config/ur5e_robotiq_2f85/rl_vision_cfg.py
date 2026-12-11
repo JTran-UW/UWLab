@@ -24,6 +24,7 @@ from isaaclab.managers import SceneEntityCfg
 from isaaclab.managers import TerminationTermCfg as DoneTerm
 from isaaclab.sensors import CameraCfg
 from isaaclab.utils import configclass
+from isaaclab_tasks.utils import preset
 from isaaclab_tasks.utils.presets import MultiBackendRendererCfg
 
 from uwlab_assets.robots.ur5e_robotiq_gripper import EXPLICIT_UR5E_ROBOTIQ_2F85
@@ -861,52 +862,31 @@ class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArm
 
 
 @configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsDino3MAPCfg(
+class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACVisRandCfg(
     Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsCfg
 ):
-    """The expert-envs twin with frozen DINOv3 ViT-S/16 patch tokens (``dino_tokens``, 2 x 64 x 384 at 128 px side + wrist) in
-    place of the image, for the map encoder. Image augmentation runs here, before DINO (eval: set
-    ``env.observations.dino_tokens.tokens.params.image_aug=false``)."""
+    """FlashSAC vision task: RtxLook + ORLight on the UWLab renderer (Warp / OptiX), randomized (textures, HDRIs,
+    lighting, camera pose and focal length) on reset and every 4 s. Override the redraw with
+    ``env.events.visual_rand_interval.interval_range_s=[T,T]`` (``[0,0]``: every step) or
+    ``env.events.visual_rand_interval=null`` (reset only). Encoder: wide CNN on 64 px side + wrist RGB by default;
+    ``presets=resnet_frozen|resnet|dino_map`` (see ``OmniReset_FlashSACVisionRunnerCfg``)."""
 
     def __post_init__(self):
         super().__post_init__()
-        for cam in (self.scene.side_camera, self.scene.wrist_camera):
-            cam.height = cam.width = DINO3_RES
-        self.observations.dino_tokens = VisionDinoTokensObsCfg()
-        self.observations.dino_tokens.tokens.params.update(
+        add_rtx_look(self, randomize=True, interval_s=4.0, or_lighting=True)
+        # dino_map: frozen DINOv3 patch tokens at 128 px in place of the image (augmented here, before DINO)
+        dino = VisionDinoTokensObsCfg()
+        dino.tokens.params.update(
             sensor_cfgs=list(self.observations.image.image.params["sensor_cfgs"]),
             image_aug=True,
             blur_kernel=5,
             blur_sigma_max=1.15,
         )
-        self.observations.image = None
-
-
-@configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsDino3TailCfg(
-    Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsDino3MAPCfg
-):
-    """The Dino3MAP twin with DINOv3 tokens after block 10 (prefix + patches, 2 x 69 x 384) for the ``dino_tail``
-    encoder, which trains the last 2 blocks."""
-
-    def __post_init__(self):
-        super().__post_init__()
-        self.observations.dino_tokens.tokens.func = dino_block_tokens
-        self.observations.dino_tokens.tokens.params["split_block"] = 10
-
-
-@configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACVisRandCfg(
-    Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsDino3TailCfg
-):
-    """FlashSAC vision task: RtxLook + ORLight on the UWLab renderer (Warp / OptiX), randomized (textures, HDRIs,
-    lighting, camera pose and focal length) on reset and every 4 s. Override the redraw with
-    ``env.events.visual_rand_interval.interval_range_s=[T,T]`` (``[0,0]``: every step) or
-    ``env.events.visual_rand_interval=null`` (reset only)."""
-
-    def __post_init__(self):
-        super().__post_init__()
-        add_rtx_look(self, randomize=True, interval_s=4.0, or_lighting=True)
+        self.observations.dino_tokens = preset(default=None, dino_map=dino)
+        self.observations.image = preset(default=self.observations.image, dino_map=None)
+        for cam in (self.scene.side_camera, self.scene.wrist_camera):
+            cam.height = preset(default=cam.height, dino_map=DINO3_RES)
+            cam.width = preset(default=cam.width, dino_map=DINO3_RES)
 
 
 @configclass

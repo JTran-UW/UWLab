@@ -287,7 +287,8 @@ def _freeze_batchnorm(module: nn.Module) -> None:
 class ResNetStateEncoder(nn.Module):
     """One torchvision ResNet-18 per camera (ImageNet weights from ``weights_path``, BatchNorm statistics frozen,
     bf16 autocast) on the 0..255 channel-stacked cameras -> unit linear to ``image_embed_dim``; state -> unit linear
-    to ``state_embed_dim``; output = concat. ``backbone_parameters`` are the ResNet weights (own LR scale)."""
+    to ``state_embed_dim``; output = concat. ``backbone_parameters`` are the ResNet weights (own LR scale);
+    ``freeze_backbone`` keeps them fixed (no gradients) and trains only the projections."""
 
     def __init__(
         self,
@@ -297,10 +298,12 @@ class ResNetStateEncoder(nn.Module):
         state_embed_dim: int,
         num_cameras: int = 2,
         weights_path: str = "",
+        freeze_backbone: bool = False,
     ):
         super().__init__()
         from torchvision.models import resnet18
 
+        assert weights_path or not freeze_backbone, "a frozen ResNet needs pretrained weights (encoder_weights)"
         assert image_shape[0] == 3 * num_cameras, f"{image_shape[0]} channels are not {num_cameras} RGB cameras"
         self.num_cameras = num_cameras
         trunks = []
@@ -312,6 +315,8 @@ class ResNetStateEncoder(nn.Module):
             _freeze_batchnorm(net)
             trunks.append(net)  # default layout: multi-GPU all-reduce flattens grads with .view(-1)
         self.trunks = nn.ModuleList(trunks)
+        self.freeze_backbone = freeze_backbone
+        self.trunks.requires_grad_(not freeze_backbone)
         self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
         self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
         self.image_fc = UnitLinear(512 * num_cameras, image_embed_dim, bias=False)
@@ -320,7 +325,7 @@ class ResNetStateEncoder(nn.Module):
         self.normalize_parameters()
 
     def backbone_parameters(self) -> list[nn.Parameter]:
-        return list(self.trunks.parameters())
+        return [] if self.freeze_backbone else list(self.trunks.parameters())
 
     @torch.no_grad()
     def normalize_parameters(self) -> None:
@@ -1924,6 +1929,7 @@ class FlashSACRGB(FlashSACDemo):
                 alg_cfg.get("state_embed_dim", 64),
                 num_cameras=alg_cfg.get("encoder_num_cameras", 2),
                 weights_path=alg_cfg.get("encoder_weights", ""),
+                freeze_backbone=alg_cfg.get("encoder_backbone_lr_scale", 0.1) == 0.0,
             ).to(device)
         elif alg_cfg.get("encoder_type") == "dino_tail":
             encoder = DinoTailMAPEncoder(
@@ -2047,7 +2053,8 @@ class FlashSACRGBAlgorithmCfg(FlashSACDemoAlgorithmCfg):
     encoder_weights: str = ""
     """resnet18 encoder: torchvision state dict to start from (e.g. ImageNet resnet18-f37072fd.pth; "" = random init)."""
     encoder_backbone_lr_scale: float = 0.1
-    """LR of a pretrained encoder backbone (resnet18 trunks, dino_tail blocks) relative to the encoder LR."""
+    """LR of a pretrained encoder backbone (resnet18 trunks, dino_tail blocks) relative to the encoder LR; 0 freezes the
+    resnet18 trunks."""
     dino_split_block: int = 10
     """dino_tail encoder: blocks before this index run frozen in the env (cached tokens); the rest train here.
     ``encoder_weights`` is the DINOv3 model folder (as the env's ``dino_block_tokens`` term)."""

@@ -5,6 +5,7 @@
 
 from isaaclab.utils import configclass
 from isaaclab_flashsac.rl_cfg import FlashSACActorCfg, FlashSACCriticCfg, FlashSACRunnerCfg
+from isaaclab_tasks.utils import preset
 
 from uwlab_rl.flashsac import FlashSACDemoAlgorithmCfg, FlashSACRGBAlgorithmCfg
 
@@ -12,6 +13,7 @@ from uwlab_rl.flashsac import FlashSACDemoAlgorithmCfg, FlashSACRGBAlgorithmCfg
 EXPERT_P99_ACTION_BOUNDS = (4.77, 8.78, 8.01, 12.78, 14.39, 9.16, 8.89)
 # the same for the sysid-finetuned PPO expert (model_2500) under the eval OSC action of the max-sysid tasks
 SYSID_EXPERT_P99_ACTION_BOUNDS = (17.04, 16.88, 27.88, 16.03, 20.52, 6.46, 11.53)
+RESNET18_IMAGENET_WEIGHTS = "/workspace/uwlab/checkpoints/resnet18-f37072fd.pth"
 
 
 @configclass
@@ -169,32 +171,34 @@ class OmniReset_FlashSACRGB4096SysidAuxRunnerCfg(OmniReset_FlashSACRGB4096SysidR
 
 
 @configclass
-class OmniReset_FlashSACDino3MAPRunnerCfg(OmniReset_FlashSACRGB4096SysidAuxRunnerCfg):
-    """The max-sysid aux pixel recipe on frozen DINOv3 ViT-S/16 patch tokens (``dino_tokens``, fp16 in the buffer)
-    through a trained MAP head (8 queries per camera); images are augmented in the env, so no update-time augmentation.
+class OmniReset_FlashSACVisionRunnerCfg(OmniReset_FlashSACRGB4096SysidAuxRunnerCfg):
+    """FlashSAC vision recipe for the ``Vision-FlashSAC-VisRand`` / ``-NoVisRand`` tasks. The encoder is chosen with
+    ``presets=`` (the env side switches with it):
+
+    - default: wide CNN (``pixel``, width 2) on the 64 px side + wrist RGB images
+    - ``resnet_frozen``: ImageNet ResNet-18 per camera, trunks frozen, projections trained
+    - ``resnet``: the same ResNet-18 trunks trained at 0.1x the encoder LR
+    - ``dino_map``: frozen DINOv3 ViT-S/16 patch tokens (128 px, computed in the env) through a trained MAP head
     """
 
-    obs_groups = {"actor": ["dino_tokens", "vision_state"], "critic": ["dino_tokens", "vision_state"]}
+    obs_groups = preset(
+        default={"actor": ["image", "vision_state"], "critic": ["image", "vision_state"]},
+        dino_map={"actor": ["dino_tokens", "vision_state"], "critic": ["dino_tokens", "vision_state"]},
+    )
 
     def __post_init__(self):
         super().__post_init__()
-        self.algorithm.image_group = "dino_tokens"
-        self.algorithm.buffer_obs_dtype = {"dino_tokens": "float16"}
-        self.algorithm.encoder_type = "map"
-        self.algorithm.encoder_num_cameras = 2
-        self.algorithm.map_queries = 8
-        self.algorithm.image_aug = False
-        self.algorithm.replay_audit_every = 0
-        self.algorithm.replay_buffer_size = 300_000
-
-
-@configclass
-class OmniReset_FlashSACDino3TailRunnerCfg(OmniReset_FlashSACDino3MAPRunnerCfg):
-    """The Dino3MAP recipe with DINOv3's last 2 blocks trainable (``dino_tail`` on cached block-10 tokens, LR x0.1)."""
-
-    def __post_init__(self):
-        super().__post_init__()
-        self.algorithm.encoder_type = "dino_tail"
-        self.algorithm.encoder_weights = "/workspace/uwlab/checkpoints/dinov3/vit_small_patch16_dinov3.lvd1689m"
-        self.algorithm.dino_split_block = 10
-        self.algorithm.encoder_backbone_lr_scale = 0.1
+        alg = self.algorithm
+        alg.encoder_num_cameras = 2
+        alg.encoder_type = preset(default="pixel", resnet_frozen="resnet18", resnet="resnet18", dino_map="map")
+        alg.encoder_width = preset(default=2.0, resnet_frozen=1.0, resnet=1.0, dino_map=1.0)
+        alg.encoder_weights = preset(
+            default="", resnet_frozen=RESNET18_IMAGENET_WEIGHTS, resnet=RESNET18_IMAGENET_WEIGHTS, dino_map=""
+        )
+        alg.encoder_backbone_lr_scale = preset(default=0.1, resnet_frozen=0.0, resnet=0.1, dino_map=0.1)
+        alg.image_group = preset(default="image", dino_map="dino_tokens")
+        alg.buffer_obs_dtype = preset(default={"image": "uint8"}, dino_map={"dino_tokens": "float16"})
+        alg.image_aug = preset(default=alg.image_aug, dino_map=False)  # dino_map: augmented in the env, before DINO
+        alg.map_queries = 8
+        alg.replay_audit_every = preset(default=alg.replay_audit_every, dino_map=0)
+        alg.replay_buffer_size = preset(default=alg.replay_buffer_size, dino_map=300_000)
