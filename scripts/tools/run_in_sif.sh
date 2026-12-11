@@ -5,7 +5,7 @@
 # usage: SIF=<image.sif> bash scripts/tools/run_in_sif.sh --setup            # once: pinned rsl-rl-lib + rsl-rl-flashsac + imageio-ffmpeg into the overlay
 #        SIF=<image.sif> bash scripts/tools/run_in_sif.sh <script> <args...>  # e.g. scripts/reinforcement_learning/flashsac/eval_video.py ...
 # UWLAB_OPTIX_DEPS=<stock|r570> puts _optix_deps/<flavor> (scripts/tools/build_optix_deps.sh) first on PYTHONPATH for the
-# OptiX renderer backend; see README_optix_renderer.md.
+# OptiX renderer backend.
 set -uo pipefail
 E=$(cd "$(dirname "$0")/../.." && pwd); SIF=${SIF:-$HOME/sif/uwlab_isaaclab31_cu130.sif}
 R=$E/.sif_overlay; mkdir -p "$R/cache" "$R/home" "$R/overlay/upper" "$R/overlay/work"

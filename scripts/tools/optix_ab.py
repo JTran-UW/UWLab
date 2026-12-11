@@ -7,7 +7,7 @@
 the UWLab Newton renderer, compare every output and time both.
 
 The env itself runs with whatever backend its cameras are configured for; the comparison calls the cameras' render
-context directly, so both images come from one state. Needs warp-optix on the path (see README_optix_renderer.md).
+context directly, so both images come from one state. Needs warp-optix on the path (scripts/tools/build_optix_deps.sh).
 """
 
 import argparse
