@@ -548,7 +548,7 @@ class FlashSACRGB(FlashSACDemo):
         expert_bc_gate_down: float = 0.85,
         expert_bc_gate_up: float = 1.5,
         expert_bc_weight_min: float = 0.01,
-        expert_bc_gate_key: str = "Curriculum/reset_event_log/Metrics/monitor_env_end_of_episode_success_rate",
+        expert_bc_gate_key: str = "Curriculum/reset_event_log/Metrics/policy_env_end_of_episode_success_rate",
         expert_bc_encoder: bool = False,
         caps_temporal_weight: float = 0.0,
         lr_schedule_reset_on_load: bool = False,
@@ -2083,7 +2083,7 @@ class FlashSACRGBAlgorithmCfg(FlashSACDemoAlgorithmCfg):
     expert_bc_gate_down: float = 0.85
     expert_bc_gate_up: float = 1.5
     expert_bc_weight_min: float = 0.01
-    expert_bc_gate_key: str = "Curriculum/reset_event_log/Metrics/monitor_env_end_of_episode_success_rate"
+    expert_bc_gate_key: str = "Curriculum/reset_event_log/Metrics/policy_env_end_of_episode_success_rate"
     """Length of the linear anneal in iterations (0 = jump to the final weight at the start)."""
     """Weight of a behaviour-cloning MSE added to the actor loss: sampled action vs the state expert's action for the
     same observation, on every replayed transition (needs ``expert_policy_checkpoint``; 0 = off)."""

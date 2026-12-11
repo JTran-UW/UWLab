@@ -40,7 +40,7 @@ from uwlab.envs.mdp.actions.actions_cfg import DifferentialInverseKinematicsActi
 from uwlab_tasks.manager_based.manipulation.omnireset.mdp import utils
 
 from ..assembly_keypoints import Offset
-from .success_guided_sampler import OutcomeQueue, RollingMean, SuccessGuidedSampler, distributed_world
+from .rolling_mean import RollingMean
 from .success_monitor_cfg import SuccessMonitorCfg
 from .visited_states import VisitedStateBuffer, build_tree, get_path, leaf_paths
 
@@ -1151,33 +1151,6 @@ class MultiResetManager(ManagerTermBase):
 
         self.task_id = torch.randint(0, self.num_tasks, (self.num_envs,), device=self.device)
 
-        # Success Guided Sampling over all states of all reset types (global id = offset[type] + local index);
-        # probs act as the base measure. sgs_bypass=True falls back to the probs/uniform draw (used for eval).
-        self.state_offsets = torch.cat(
-            [torch.zeros(1, dtype=torch.long, device=self.device), self.num_states.cumsum(0)]
-        )
-        self.state_id = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
-        self.state_type = torch.repeat_interleave(torch.arange(self.num_tasks, device=self.device), self.num_states)
-        self.sgs = None
-        self.sgs_bypass = False
-        # async_outcomes: push each env's success_once (SuccessLatch reward term) when it resets (PPO-style per-env
-        # episodes). uniform_monitor_every: every k-th env always samples uniformly and only logs success.
-        self.sgs_async = False
-        self.sgs_monitor = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
-        sgs_cfg = dict(cfg.params.get("sgs") or {})
-        if sgs_cfg:
-            self.sgs_async = bool(sgs_cfg.pop("async_outcomes", False))
-            self.sgs_monitor_every = int(sgs_cfg.pop("uniform_monitor_every", 0))
-            self.use_holdout_arms = bool(sgs_cfg.pop("holdout_arms", False))
-            if self.sgs_monitor_every > 0:
-                monitor_cfg = SuccessMonitorCfg(
-                    monitored_history_len=100, num_monitored_data=self.num_tasks, device=env.device
-                )
-                self.monitor_success = monitor_cfg.class_type(monitor_cfg)
-            base = (self.probs / self.num_states.float())[self.state_type]
-            self.sgs = SuccessGuidedSampler(
-                int(self.num_states.sum()), base_weights=base, device=self.device, **sgs_cfg
-            )
         # copy of what this term writes to extras["log"]: _reset_idx replaces that dict after the reset events run,
         # so the reset_event_log curriculum term re-emits it
         self.last_log: dict[str, float] = {}
@@ -1187,38 +1160,18 @@ class MultiResetManager(ManagerTermBase):
         every = int(cfg.params.get("expert_env_every", 0) or 0)
         self.expert_mask = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         if every > 0:
-            assert (
-                self.sgs is None or self.sgs_async
-            ), "expert envs with SGS need sgs.async_outcomes (per-env outcome filtering)"
             self.expert_mask = torch.arange(self.num_envs, device=self.device) % every == 0
-        # SGS monitors: every k-th policy env (expert envs neither feed nor monitor the sampler)
-        if self.sgs is not None and getattr(self, "sgs_monitor_every", 0) > 0:
-            self.sgs_monitor[(~self.expert_mask).nonzero().flatten()[:: self.sgs_monitor_every]] = True
-        # holdout_arms: the monitor envs become eval-only (FlashSACRGB keeps them out of the replay buffer) and act, by
-        # thirds, with a plain policy sample (0), the critic's best of N (1) or its worst of N (2); -1 = not a holdout
-        self.holdout_arm = torch.full((self.num_envs,), -1, dtype=torch.long, device=self.device)
-        if getattr(self, "use_holdout_arms", False):
-            ids = self.sgs_monitor.nonzero().flatten()
-            self.holdout_arm[ids] = torch.arange(len(ids), device=self.device) % 3
         self.split_success = (
             {
                 name: RollingMean(int(m.sum()), self.device)
                 for name, m in (
-                    ("policy_env", ~self.expert_mask & (self.holdout_arm < 0)),
+                    ("policy_env", ~self.expert_mask),
                     ("expert_env", self.expert_mask),
                 )
             }
             if every > 0
             else {}
         )
-        if self.split_success:
-            for k, name in enumerate(("plain", "best", "worst")):
-                if bool((self.holdout_arm == k).any()):
-                    self.split_success[f"holdout_{name}_env"] = RollingMean(
-                        int((self.holdout_arm == k).sum()), self.device
-                    )
-        if self.split_success and bool(self.sgs_monitor.any()):  # uniform-reset policy envs: unbiased under SGS
-            self.split_success["monitor_env"] = RollingMean(int(self.sgs_monitor.sum()), self.device)
         self.bon_mask = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self.explorer_mask = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
 
@@ -1272,65 +1225,6 @@ class MultiResetManager(ManagerTermBase):
                 "visited": RollingMean(n_exp, self.device),
             }
             self.visited_reset_rate = RollingMean(n_exp, self.device)
-
-    def sgs_update(self, state_ids: torch.Tensor, outcomes: torch.Tensor) -> None:
-        if self.sgs is not None:
-            self.sgs.update(state_ids, outcomes)
-
-    def sgs_stats(self) -> dict[str, float]:
-        return {} if self.sgs is None else self.sgs.stats(self.state_type, self.num_tasks)
-
-    def _sgs_push_finished(self, env_ids: torch.Tensor) -> None:
-        latch = self._env.reward_manager.get_term_cfg("success_latch").func.latch
-        finished = self._env.episode_length_buf[env_ids] > 0
-        outcome = latch[env_ids]
-        monitor = self.sgs_monitor[env_ids]
-        push = finished & ~monitor & ~self.expert_mask[env_ids]
-        watched = finished & monitor
-        if distributed_world() > 1:
-            # applied on every rank by sgs_sync, pooled across ranks
-            self._sgs_queues()
-            self.sgs_queue.push(self.state_id[env_ids][push], outcome[push])
-            self.monitor_queue.push(self.task_id[env_ids][watched], outcome[watched])
-        else:
-            if push.any():
-                self.sgs.update(self.state_id[env_ids][push], outcome[push])
-            if watched.any():
-                self.monitor_success.success_update(self.task_id[env_ids][watched], outcome[watched].float())
-            self._sgs_log(bool(watched.any()))
-        latch[env_ids] = False
-
-    def _sgs_queues(self) -> None:
-        if getattr(self, "sgs_queue", None) is None:
-            self.sgs_queue, self.monitor_queue = OutcomeQueue(self.device), OutcomeQueue(self.device)
-
-    def _sgs_log(self, monitor_updated: bool) -> None:
-        if "log" not in self._env.extras:
-            self._env.extras["log"] = {}
-        log = self.sgs_stats()
-        if monitor_updated:
-            rates = self.monitor_success.get_success_rate()
-            log.update({
-                f"Metrics/uniform_success_once_task_{k}": rates[k].item()
-                for k in range(self.num_tasks)
-                if self.probs[k] > 0
-            })
-        self._env.extras["log"].update(log)
-        self.last_log.update(log)
-
-    def sgs_sync(self) -> None:
-        """Multi-GPU: pool every rank's queued outcomes and monitor results and apply them in rank order, so all ranks
-        keep identical samplers. A collective: called by the ``sgs_sync`` global-time interval event."""
-        if self.sgs is None or distributed_world() == 1:
-            return
-        self._sgs_queues()
-        ids, out = self.sgs_queue.flush()
-        if ids.numel():
-            self.sgs.update(ids, out)
-        tids, tout = self.monitor_queue.flush()
-        if tids.numel():
-            self.monitor_success.success_update(tids, tout.float())
-        self._sgs_log(tids.numel() > 0)
 
     def _visited_scene_state(self) -> dict:
         """The live scene state (relative to env origins) restricted to the reset datasets' leaves."""
@@ -1425,7 +1319,7 @@ class MultiResetManager(ManagerTermBase):
     def set_bon_every(self, every: int) -> None:
         """Training envs that act best-of-N (FlashSACRGB ``critic_pick_every``): success is logged for them and for the
         plain-acting training envs separately."""
-        free = (~self.expert_mask & (self.holdout_arm < 0)).nonzero().flatten()
+        free = (~self.expert_mask).nonzero().flatten()
         self.bon_mask[:] = False
         self.bon_mask[free[every // 2 :: every]] = True
         if self.split_success and every > 1:
@@ -1438,36 +1332,28 @@ class MultiResetManager(ManagerTermBase):
         self.explorer_mask[:] = False
         self.explorer_mask[ids.to(self.device)] = True
         if self.split_success:
-            policy = ~self.expert_mask & (self.holdout_arm < 0) & ~self.explorer_mask
+            policy = ~self.expert_mask & ~self.explorer_mask
             self.split_success["explorer_env"] = RollingMean(int(self.explorer_mask.sum()), self.device)
             self.split_success["policy_env"] = RollingMean(int(policy.sum()), self.device)
             if "plain_env" in self.split_success:
                 self.split_success["plain_env"] = RollingMean(int((policy & ~self.bon_mask).sum()), self.device)
 
     def _log_split_success(self, env_ids: torch.Tensor) -> None:
-        """End-of-episode success of the policy envs, the expert envs and (with SGS) the uniform-reset monitor envs,
-        each a rolling mean over its last (number of envs in the group) finished episodes. Reads the task_command metric the env logs as
+        """End-of-episode success of the policy envs and the expert envs, each a rolling mean over its last
+        (number of envs in the group) finished episodes. Reads the task_command metric the env logs as
         Metrics/task_command/end_of_episode_success_rate, before the command term resets it."""
         cmd = self._env.command_manager.get_term("task_command")
         finished = self._env.episode_length_buf[env_ids] > 0
         values = cmd.metrics["end_of_episode_success_rate"][env_ids]
         is_expert = self.expert_mask[env_ids]
         log = {}
-        arm = self.holdout_arm[env_ids]
         expl = self.explorer_mask[env_ids]
-        groups = [("policy_env", finished & ~is_expert & (arm < 0) & ~expl), ("expert_env", finished & is_expert)]
+        groups = [("policy_env", finished & ~is_expert & ~expl), ("expert_env", finished & is_expert)]
         if "explorer_env" in self.split_success:
             groups.append(("explorer_env", finished & expl))
-        groups += [
-            (f"holdout_{n}_env", finished & (arm == k))
-            for k, n in enumerate(("plain", "best", "worst"))
-            if f"holdout_{n}_env" in self.split_success
-        ]
-        if "monitor_env" in self.split_success:
-            groups.append(("monitor_env", finished & self.sgs_monitor[env_ids]))
         if "bon_env" in self.split_success:
             bon = self.bon_mask[env_ids]
-            groups += [("bon_env", finished & bon), ("plain_env", finished & ~is_expert & (arm < 0) & ~bon & ~expl)]
+            groups += [("bon_env", finished & bon), ("plain_env", finished & ~is_expert & ~bon & ~expl)]
         for name, sel in groups:
             rolling = self.split_success[name]
             rolling.push(values[sel])
@@ -1485,7 +1371,6 @@ class MultiResetManager(ManagerTermBase):
         reset_types: list[str],
         probs: list[float],
         success: str | None = None,
-        sgs: dict | None = None,
         max_states: int | list[int] | None = None,
         max_states_seed: int = 0,
         max_joint_vel: float | None = None,
@@ -1521,9 +1406,6 @@ class MultiResetManager(ManagerTermBase):
             ep_lengths = self._env.episode_length_buf[env_ids].float()
             self._env.extras["log"]["Metrics/mean_episode_length"] = ep_lengths.mean().item()
 
-        if self.sgs is not None and self.sgs_async:
-            self._sgs_push_finished(env_ids)
-
         all_env_ids = env_ids
         if getattr(self, "visited_cfg", None):
             self._log_success_by_source(env_ids)
@@ -1537,15 +1419,8 @@ class MultiResetManager(ManagerTermBase):
                 self.last_log["visited/src_step_mean"] = self.visited.src_step[slots].float().mean().item()
                 env_ids = env_ids[~torch.isin(env_ids, vis)]
         if len(env_ids) > 0:
-            # Sample which dataset (and state) to use for each environment; monitor envs always sample from probs
+            # Sample which dataset to use for each environment
             dataset_indices = torch.multinomial(self.probs, len(env_ids), replacement=True)
-            global_ids = None
-            if self.sgs is not None and not self.sgs_bypass:
-                use = ~self.sgs_monitor[env_ids] & ~self.expert_mask[env_ids]
-                if use.any():
-                    global_ids = torch.full((len(env_ids),), -1, dtype=torch.long, device=self.device)
-                    global_ids[use] = self.sgs.sample(int(use.sum()))
-                    dataset_indices[use] = self.state_type[global_ids[use]]
             self.task_id[env_ids] = dataset_indices
 
             # Process each dataset's environments
@@ -1558,11 +1433,6 @@ class MultiResetManager(ManagerTermBase):
                 state_indices = torch.randint(
                     0, self.num_states[dataset_idx], (len(current_env_ids),), device=self._env.device
                 )
-                if global_ids is not None:
-                    g = global_ids[mask]
-                    picked = g >= 0
-                    state_indices[picked] = g[picked] - self.state_offsets[dataset_idx]
-                self.state_id[current_env_ids] = state_indices + self.state_offsets[dataset_idx]
                 states_to_reset_from = sample_from_nested_dict(self.datasets[dataset_idx], state_indices)
                 self._reset_to(states_to_reset_from["initial_state"], env_ids=current_env_ids, is_relative=True)
 
@@ -1647,11 +1517,6 @@ def _as_torch(x):
 def capture_visited_states(env, env_ids, term_name: str = "reset_from_reset_states") -> None:
     """Global-time interval event every env step: the reset event stores visited policy-env states."""
     env.event_manager.get_term_cfg(term_name).func.capture_visited()
-
-
-def sgs_sync(env, env_ids, term_name: str = "reset_from_reset_states") -> None:
-    """Global-time interval event (same step on every rank): pools multi-GPU SGS outcomes; no-op on one GPU."""
-    env.event_manager.get_term_cfg(term_name).func.sgs_sync()
 
 
 def reset_event_log(env, env_ids, term_name: str = "reset_from_reset_states") -> dict[str, float] | None:

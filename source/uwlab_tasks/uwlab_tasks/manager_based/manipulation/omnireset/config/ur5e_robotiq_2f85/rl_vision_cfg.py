@@ -20,7 +20,6 @@ from isaaclab.managers import EventTermCfg as EventTerm
 from isaaclab.managers import ManagerTermBase
 from isaaclab.managers import ObservationGroupCfg as ObsGroup
 from isaaclab.managers import ObservationTermCfg as ObsTerm
-from isaaclab.managers import RewardTermCfg as RewTerm
 from isaaclab.managers import SceneEntityCfg
 from isaaclab.managers import TerminationTermCfg as DoneTerm
 from isaaclab.sensors import CameraCfg
@@ -1315,36 +1314,10 @@ class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArm
 
 
 @configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsSGSCfg(
+class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsDino3MAPCfg(
     Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsCfg
 ):
-    """The RtxLook expert-envs twin with Success Guided Sampling over the policy envs' reset states (H=10; every
-    16th policy env samples uniformly as an unbiased monitor; outcomes pooled across ranks).
-    """
-
-    def __post_init__(self):
-        super().__post_init__()
-        self.events.reset_from_reset_states.params["sgs"] = dict(
-            history=10,
-            target=0.5,
-            kappa=1.0,
-            temperature=2.0,
-            eps=1e-4,
-            empty_rate=0.5,
-            async_outcomes=True,
-            uniform_monitor_every=16,
-        )
-        self.rewards.success_latch = RewTerm(func=task_mdp.SuccessLatch, weight=1.0)
-        self.events.sgs_sync = EventTerm(
-            func=task_mdp.sgs_sync, mode="interval", interval_range_s=(1.0, 1.0), is_global_time=True
-        )
-
-
-@configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsSGSDino3MAPCfg(
-    Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsSGSCfg
-):
-    """The SGS twin with frozen DINOv3 ViT-S/16 patch tokens (``dino_tokens``, 2 x 64 x 384 at 128 px side + wrist) in
+    """The expert-envs twin with frozen DINOv3 ViT-S/16 patch tokens (``dino_tokens``, 2 x 64 x 384 at 128 px side + wrist) in
     place of the image, for the map encoder. Image augmentation runs here, before DINO (eval: set
     ``env.observations.dino_tokens.tokens.params.image_aug=false``)."""
 
@@ -1363,8 +1336,8 @@ class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArm
 
 
 @configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsSGSDino3TailCfg(
-    Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsSGSDino3MAPCfg
+class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsDino3TailCfg(
+    Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsDino3MAPCfg
 ):
     """The Dino3MAP twin with DINOv3 tokens after block 10 (prefix + patches, 2 x 69 x 384) for the ``dino_tail``
     encoder, which trains the last 2 blocks."""
@@ -1376,8 +1349,8 @@ class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArm
 
 
 @configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsSGSDino3TailORLightCfg(
-    Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsSGSDino3TailCfg
+class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsDino3TailORLightCfg(
+    Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsDino3TailCfg
 ):
     """Dino3Tail under the OmniReset-matched lighting (``OR_LIGHTING``: sky-lit, point-sun shadows)."""
 
@@ -1389,10 +1362,10 @@ class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArm
 
 
 @configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsSGSORLightCfg(
-    Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsSGSCfg
+class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsORLightCfg(
+    Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsCfg
 ):
-    """The image-observation SGS task under the OmniReset-matched lighting (``OR_LIGHTING``)."""
+    """The image-observation task under the OmniReset-matched lighting (``OR_LIGHTING``)."""
 
     def __post_init__(self):
         super().__post_init__()
@@ -1435,10 +1408,10 @@ class HasTeacherPolicyObsCfg(ObsGroup):
 
 
 @configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsSGSORLightHasTeacherCfg(
-    Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsSGSORLightCfg
+class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsORLightHasTeacherCfg(
+    Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsORLightCfg
 ):
-    """The raw-image ORLight SGS task plus the ``teacher`` obs group of yandaboa's multimodal HasTeacher BC teacher."""
+    """The raw-image ORLight task plus the ``teacher`` obs group of yandaboa's multimodal HasTeacher BC teacher."""
 
     def __post_init__(self):
         super().__post_init__()
@@ -1446,19 +1419,8 @@ class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArm
 
 
 @configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsSGSDino3TailORLightHoldoutCfg(
-    Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsSGSDino3TailORLightCfg
-):
-    """Dino3Tail-ORLight with eval-only uniform-reset envs (every 8th policy env): plain / best-of-N / worst-of-N by Q."""
-
-    def __post_init__(self):
-        super().__post_init__()
-        self.events.reset_from_reset_states.params["sgs"].update(uniform_monitor_every=8, holdout_arms=True)
-
-
-@configclass
 class Ur5eRobotiq2f85RelCartesianOSCVisionRoundTrunkCfg(
-    Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsSGSDino3TailORLightCfg
+    Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsDino3TailORLightCfg
 ):
     """Dino3Tail-ORLight on FurnitureBench round-table trunk (round leg into the table top), matched to its PhysX state
     expert (``State-Finetune-v0`` with sysid / OSC-gain randomization and the action scale frozen at full progress):
