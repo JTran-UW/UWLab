@@ -655,8 +655,8 @@ def add_rtx_look(cfg, randomize: bool = False, interval_s: float | None = None, 
     if randomize:
         res = Path(__file__).parent / "resources"
         params.update(
-            hdri_config_path=str(res / "hdri_paths_train_subset100.yaml"),
-            texture_config_path=str(res / "texture_paths_train_subset150.yaml"),
+            hdri_config_path=str(res / "hdri_paths.yaml"),
+            texture_config_path=str(res / "texture_paths.yaml"),
         )
     cfg.events.rtx_look = EventTerm(func=RandomizeRtxLook, mode="reset", params=params)
     # objects rest ~3 mm below the visual mat top under Newton; without this the mat shows through the hole floor
