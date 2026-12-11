@@ -36,13 +36,11 @@ from .rl_camera_bench_cfg import _RGB_SCENE, _camera, _static_curtain, apply_isa
 from .rl_state_cfg import (
     POSE_OBS_CLIP,
     FinetuneEvalEventCfg,
-    FinetuneEventCfg,
     ObservationsCfg,
     RlStateSceneCfg,
     Ur5eRobotiq2f85RelCartesianOSCTrainCfg,
     variants,
 )
-from .rl_state_symmetry_cfg import HOLE_SYMMETRY, PEG_SYMMETRY, SymmetryObsCfg
 
 VISION_RES = 64
 VISION_HORIZON = 160
@@ -126,9 +124,6 @@ class Ur5eRobotiq2f85RelCartesianOSCVisionCfg(Ur5eRobotiq2f85RelCartesianOSCTrai
         self.episode_length_s = 1.0e6
         self.events.reset_from_reset_states.params["max_states"] = None
         self.events.reset_from_reset_states.params["max_joint_vel"] = -1.0
-        # symmetric success is opt-in (env.commands.task_command.symmetric_success=true)
-        self.commands.task_command.insertive_symmetry = PEG_SYMMETRY
-        self.commands.task_command.receptive_symmetry = HOLE_SYMMETRY
 
 
 @configclass
@@ -140,25 +135,6 @@ class Vision3CamSceneCfg(VisionSceneCfg):
         20.10,
         res=VISION_RES,
     )
-
-
-# Symmetry declarations of the jtran-uw main-branch assets the symmetry-invariant PPO expert was trained with.
-
-
-# the symmetric state expert's policy obs, exactly as it was trained (State-Symmetry-v0)
-SymExpertPolicyObsCfg = SymmetryObsCfg
-
-
-@configclass
-class VisionSymObservationsCfg(VisionObservationsCfg):
-    policy: SymExpertPolicyObsCfg = SymExpertPolicyObsCfg()
-
-
-@configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionSymCfg(Ur5eRobotiq2f85RelCartesianOSCVisionCfg):
-    """Vision task whose ``policy`` group is the symmetry-invariant expert observation (expert collection only)."""
-
-    observations: VisionSymObservationsCfg = VisionSymObservationsCfg()
 
 
 def stacked_gray_image(env, sensor_cfgs: list[SceneEntityCfg]) -> torch.Tensor:
@@ -181,15 +157,17 @@ class VisionStackedImageObsCfg(ObsGroup):
 
 
 @configclass
-class VisionFlashSACObservationsCfg(VisionSymObservationsCfg):
+class VisionFlashSACObservationsCfg(VisionObservationsCfg):
     camera: VisionImageObsCfg | None = None
     image: VisionStackedImageObsCfg = VisionStackedImageObsCfg()
 
 
 @configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACCfg(Ur5eRobotiq2f85RelCartesianOSCVisionSymCfg):
-    """Vision task for rsl_rl FlashSAC-RGB: ``image`` + 25-D ``vision_state`` for the agent, the symmetric expert's
-    ``policy`` obs for collection, and the env's own 160-step time-out (per-env resets, so frames re-render on reset).
+class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACCfg(Ur5eRobotiq2f85RelCartesianOSCVisionCfg):
+    """Vision task for rsl_rl FlashSAC-RGB: ``image`` + ``vision_state`` for the agent, the state expert's ``policy``
+    obs for the expert envs, and the env's own 160-step time-out (per-env resets, so frames re-render on reset).
+    Assembly-neutral: pick the parts with ``env.scene.insertive_object`` / ``receptive_object`` and their reset
+    datasets with ``env.events.reset_from_reset_states.params.dataset_dir``, as for ``...-State-v0``.
     """
 
     observations: VisionFlashSACObservationsCfg = VisionFlashSACObservationsCfg()
@@ -199,7 +177,6 @@ class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACCfg(Ur5eRobotiq2f85RelCartesia
         self.terminations.time_out = DoneTerm(func=task_mdp.time_out, time_out=True)
         self.episode_length_s = VISION_HORIZON * self.sim.dt * self.decimation
         self.num_rerenders_on_reset = 1
-        self.commands.task_command.symmetric_success = True
 
 
 def apply_max_sysid(cfg) -> None:
@@ -524,17 +501,22 @@ def stacked_rgb_image(env, sensor_cfgs: list[SceneEntityCfg]) -> torch.Tensor:
     ).permute(0, 3, 1, 2)
 
 
-_SYM_OBS = SymmetryObsCfg()
-
-
 @configclass
 class VisionAuxStateObsCfg(ObsGroup):
-    """Auxiliary state-prediction targets (stored for the aux loss, never an actor / critic input): peg and hole poses
-    and the peg-minus-hole position, exactly as the symmetry expert sees them (wrist frame, symmetry-reduced)."""
+    """Auxiliary state-prediction targets (stored for the aux loss, never an actor / critic input): the insertive and
+    receptive poses as the state expert sees them (wrist frame, axis-angle) and their position difference."""
 
-    insertive_asset_pose = _SYM_OBS.insertive_asset_pose.replace()
-    receptive_asset_pose = _SYM_OBS.receptive_asset_pose.replace()
-    insertive_minus_receptive_position = _SYM_OBS.insertive_minus_receptive_position.replace()
+    insertive_asset_pose = ObservationsCfg.PolicyCfg().insertive_asset_pose.replace()
+    receptive_asset_pose = ObservationsCfg.PolicyCfg().receptive_asset_pose.replace()
+    insertive_minus_receptive_position = ObsTerm(
+        func=task_mdp.position_difference_in_frame,
+        params={
+            "target_asset_cfg": SceneEntityCfg("insertive_object"),
+            "origin_asset_cfg": SceneEntityCfg("receptive_object"),
+            "frame_cfg": SceneEntityCfg("robot", body_names="wrist_3_link"),
+        },
+        clip=POSE_OBS_CLIP,
+    )
 
     def __post_init__(self):
         self.enable_corruption = False
@@ -833,45 +815,3 @@ class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArm
     def __post_init__(self):
         super().__post_init__()
         self.observations.teacher = HasTeacherPolicyObsCfg()
-
-
-@configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionRoundTrunkCfg(Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACVisRandCfg):
-    """Dino3Tail-ORLight on FurnitureBench round-table trunk (round leg into the table top), matched to its PhysX state
-    expert (``State-Finetune-v0`` with sysid / OSC-gain randomization and the action scale frozen at full progress):
-    43-D expert obs, 1.0 rad pose-error clip, 32 s episodes, 5-frame ``vision_state``. Run on PhysX (no Newton preset).
-    """
-
-    def __post_init__(self):
-        super().__post_init__()
-        from uwlab_assets import UWLAB_JTRAN_ASSETS_DIR
-
-        self.scene.insertive_object = variants["scene.insertive_object"]["fbroundleg"].replace()
-        self.scene.receptive_object = variants["scene.receptive_object"]["fbroundtop"].replace()
-        self.commands.task_command.insertive_symmetry = None
-        self.commands.task_command.receptive_symmetry = None
-        for name in ("insertive_asset_pose", "receptive_asset_pose"):
-            getattr(self.observations.aux_state, name).params["symmetry"] = None
-        from uwlab_assets.robots.ur5e_robotiq_gripper.kinematics import ARM_JOINT_NAMES
-
-        self.observations.policy = ObservationsCfg.PolicyCfg()
-        self.observations.vision_state.joint_pos = ObsTerm(  # PhysX-only task: the plain term, not the physics preset
-            func=task_mdp.joint_pos,
-            params={"asset_cfg": SceneEntityCfg("robot", joint_names=ARM_JOINT_NAMES, preserve_order=True)},
-        )
-        for name in ("prev_actions", "joint_pos", "end_effector_pose"):
-            getattr(self.observations.vision_state, name).history_length = 5
-        ft = FinetuneEventCfg()
-        for name in ("randomize_arm_sysid", "randomize_osc_gains"):
-            term = getattr(ft, name)
-            term.params["initial_scale_progress"] = 1.0
-            setattr(self.events, name, term)
-        self.actions.arm.scale_xyz_axisangle = (0.01, 0.01, 0.002, 0.02, 0.02, 0.2)
-        self.actions.arm.pose_error_clip = (0.05, 1.0)
-        reset = self.events.reset_from_reset_states.params
-        reset["dataset_dir"] = f"{UWLAB_JTRAN_ASSETS_DIR}/Datasets/OmniReset"
-        reset["probs"] = [1.0, 1.0, 1.0, 1.0]
-        self.rewards.ee_asset_distance = None
-        self.rewards.dense_success_reward = None
-        self.episode_length_s = 32.0
-        self.events.lower_table_mat = None  # Newton-contact offset; PhysX rests objects on the mat
