@@ -437,235 +437,6 @@ class Ur5eRobotiq2f85RelCartesianOSCVisionDinoCfg(Ur5eRobotiq2f85RelCartesianOSC
             getattr(self.observations.vision_state, term).history_length = 3
 
 
-OOD_VISUAL_EVENTS = (
-    "randomize_wrist_mount_appearance",
-    "randomize_inner_finger_appearance",
-    "randomize_insertive_object_appearance",
-    "randomize_receptive_object_appearance",
-    "randomize_table_appearance",
-    "randomize_curtain_left_appearance",
-    "randomize_curtain_back_appearance",
-    "randomize_curtain_right_appearance",
-    "randomize_sky_light",
-    "randomize_front_camera",
-    "randomize_front_camera_focal_length",
-    "randomize_wrist_camera",
-    "randomize_wrist_camera_focal_length",
-)
-
-
-class _render_only_visual_appearance(task_mdp.randomize_visual_appearance_multiple_meshes):
-    """The OmniPBR appearance randomizer for render-only eval on replicated Newton envs: its replicate_physics guard
-    protects PhysX property parsing, which material edits seen only by RTX do not touch. Static scene decorations
-    (``AssetBaseCfg`` curtains) are looked up as their cfg, so they get an ``asset.cfg`` shim for the prim path."""
-
-    def __init__(self, cfg, env):
-        import types
-
-        name = cfg.params["asset_cfg"].name
-        extras = env.scene._extras
-        static = name in extras and not hasattr(extras[name], "cfg")
-        if static:
-            extras[name] = types.SimpleNamespace(cfg=extras[name])
-        replicate = env.cfg.scene.replicate_physics
-        env.cfg.scene.replicate_physics = False
-        try:
-            super().__init__(cfg, env)
-        finally:
-            env.cfg.scene.replicate_physics = replicate
-            if static:
-                extras[name] = extras[name].cfg
-        import re
-
-        import isaaclab.sim as sim_utils
-        import omni.replicator.core as rep
-
-        stage = sim_utils.SimulationContext.instance().stage
-        prims = rep.functional.get.prims(path_pattern=self.prim_path_pattern, stage=stage)
-        self._prim_env = [int(m.group(1)) if (m := re.search(r"/env_(\d+)/", str(p.GetPath()))) else -1 for p in prims]
-        assert len(self._prim_env) == len(self._shader_prims), "mesh / material count mismatch"
-        self._all_shader_prims = list(self._shader_prims)
-
-    def __call__(
-        self,
-        env,
-        env_ids,
-        event_name: str,
-        asset_cfg: SceneEntityCfg,
-        texture_paths: list[str] | None = None,
-        texture_config_path: str | None = None,
-        mesh_names: list[str] = [],
-        texture_prob: float = 1.0,
-        colors: list[tuple[float, float, float]] | dict[str, tuple[float, float]] | None = None,
-        diffuse_tint_range: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None,
-        texture_scale_range: tuple[float, float] | None = None,
-        roughness_range: tuple[float, float] | None = None,
-        metallic_range: tuple[float, float] | None = None,
-        specular_range: tuple[float, float] | None = None,
-        per_env: bool = False,
-    ):
-        """With ``per_env``, only the meshes of ``env_ids`` are re-randomized (the base class redraws every env's)."""
-        kwargs = dict(
-            texture_paths=texture_paths,
-            texture_config_path=texture_config_path,
-            mesh_names=mesh_names,
-            texture_prob=texture_prob,
-            colors=colors,
-            diffuse_tint_range=diffuse_tint_range,
-            texture_scale_range=texture_scale_range,
-            roughness_range=roughness_range,
-            metallic_range=metallic_range,
-            specular_range=specular_range,
-        )
-        if not per_env or env_ids is None or not hasattr(self, "_all_shader_prims"):
-            return super().__call__(env, env_ids, event_name, asset_cfg, **kwargs)
-        ids = set(env_ids.tolist())
-        self._shader_prims = [p for p, e in zip(self._all_shader_prims, self._prim_env) if e in ids]
-        try:
-            return super().__call__(env, env_ids, event_name, asset_cfg, **kwargs)
-        finally:
-            self._shader_prims = self._all_shader_prims
-
-
-@configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionDinoOODCfg(Ur5eRobotiq2f85RelCartesianOSCVisionDinoCfg):
-    """Eval-only: the DINO task as trained plus the OmniReset RGB OOD visual randomization (``OODRGBEventCfg``: AmbientCG
-    textures/colors on robot mount, fingers, peg, hole, table and curtains, OOD HDRI dome light, camera pose/focal
-    jitter). USD-material/light edits only render under RTX (``presets=...,rtx``)."""
-
-    def __post_init__(self):
-        super().__post_init__()
-        add_ood_visual_events(self)
-
-
-def add_ood_visual_events(cfg, source: str = "ood", cameras: bool = True) -> None:
-    """Add the OmniReset RGB visual randomization (render-only, RTX) to a DINO cfg: ``source="ood"`` is the eval set
-    (``OODRGBEventCfg``, AmbientCG), ``"train"`` the training set (``RGBEventCfg``, Poly Haven / vMaterials + HDRIs)."""
-    from .data_collection_rgb_cfg import OODRGBEventCfg, RGBEventCfg
-
-    events = OODRGBEventCfg() if source == "ood" else RGBEventCfg()
-    for name in OOD_VISUAL_EVENTS:
-        if not cameras and "camera" in name:
-            continue
-        term = getattr(events, name)
-        if term.func is task_mdp.randomize_visual_appearance_multiple_meshes:
-            term.func = _render_only_visual_appearance
-        setattr(cfg.events, name, term)
-    if cameras:
-        # same +-15% focal jitter as the RGB eval, around our zoomed front camera (26.4) instead of 13.2
-        cfg.events.randomize_front_camera_focal_length.params["focal_length_range"] = (22.4, 30.4)
-
-
-def add_train_visual_events(cfg, per_episode: bool = False, hdri_interval_s: float = 160.0) -> None:
-    """The in-distribution RGB visual randomization without camera jitter, on a fixed subset of the training textures /
-    HDRIs (RTX keeps them all resident, and the full sets do not fit 24 GB).
-
-    The data-collection terms redraw every env's materials every 4 s, so appearance changes mid-episode. With
-    ``per_episode`` each env's meshes are redrawn only on its own reset; the dome light is one light for all envs, so
-    it moves to a single global timer of ``hdri_interval_s`` (160 s = 10 episodes)."""
-    from pathlib import Path
-
-    add_ood_visual_events(cfg, source="train", cameras=False)
-    res = Path(__file__).parent / "resources"
-    for name in OOD_VISUAL_EVENTS:
-        term = getattr(cfg.events, name, None)
-        if term is None:
-            continue
-        if "texture_config_path" in term.params:
-            term.params["texture_config_path"] = str(res / "texture_paths_train_subset150.yaml")
-        if per_episode and term.func is _render_only_visual_appearance:
-            term.mode = "reset"
-            term.interval_range_s = None
-            term.params["per_env"] = True
-    sky = cfg.events.randomize_sky_light
-    sky.params["hdri_config_path"] = str(res / "hdri_paths_train_subset100.yaml")
-    if per_episode:
-        sky.interval_range_s = (hdri_interval_s, hdri_interval_s)
-        sky.is_global_time = True
-
-
-def add_full_visual_events(
-    cfg, sky_intensity_range: tuple[float, float] = (1000.0, 4000.0), subset: bool = False
-) -> None:
-    """The original OmniReset RGB training randomization: full texture / HDRI sets redrawn every 4 s (``RGBEventCfg``)
-    plus the side and wrist camera pose / focal-length jitter on reset. ``sky_intensity_range`` rescales the HDRI dome
-    (the original range assumed the robot USD's per-env dome lights were on). ``subset`` swaps in the 150-texture / 100-HDRI
-    training subset (the full texture set can render no geometry in some RTX setups)."""
-    from .data_collection_rgb_cfg import RGBEventCfg
-
-    add_ood_visual_events(cfg, source="train", cameras=False)
-    cfg.events.randomize_sky_light.params["intensity_range"] = sky_intensity_range
-    if subset:
-        from pathlib import Path
-
-        res = Path(__file__).parent / "resources"
-        for name in OOD_VISUAL_EVENTS:
-            term = getattr(cfg.events, name, None)
-            if term is not None and "texture_config_path" in term.params:
-                term.params["texture_config_path"] = str(res / "texture_paths_train_subset150.yaml")
-        cfg.events.randomize_sky_light.params["hdri_config_path"] = str(res / "hdri_paths_train_subset100.yaml")
-    events = RGBEventCfg()
-    for name in (
-        "randomize_side_camera",
-        "randomize_side_camera_focal_length",
-        "randomize_wrist_camera",
-        "randomize_wrist_camera_focal_length",
-    ):
-        setattr(cfg.events, name, getattr(events, name))
-    # +-1 cm wrist translations that combine axes put the camera inside the gripper in ~4% of draws (black image);
-    # +-3 mm keeps every env clear
-    cfg.events.randomize_wrist_camera.params["position_deltas"] = {k: (-0.003, 0.003) for k in ("x", "y", "z")}
-
-
-# surfaces the RTX randomization re-textures, as Newton shape-label patterns under each env root
-WARP_COLOR_SURFACES = (
-    "Robot/robotiq_base_link/visuals/D415_to_Robotiq_Mount",
-    "Robot/left_inner_finger/visuals/mesh_1",
-    "Robot/right_inner_finger/visuals/mesh_1",
-    "InsertiveObject/visuals",
-    "ReceptiveObject/visuals",
-    "Table/visuals/vention_mat",
-    "CurtainLeft/geometry",
-    "CurtainBack/geometry",
-    "CurtainRight/geometry",
-)
-
-
-class randomize_newton_shape_colors(ManagerTermBase):
-    """Random solid colors on Newton visual shapes (``model.shape_color``): the part of the RGB randomization the Newton
-    Warp renderer can show (it has no textures, HDRI or PBR). One uniform color per matching shape and env."""
-
-    def __init__(self, cfg, env):
-        super().__init__(cfg, env)
-        self._ids = None
-
-    def _shape_ids(self, env, patterns):
-        from isaaclab_newton.physics import NewtonManager
-
-        labels = list(NewtonManager.get_model().shape_label)
-        ids = []
-        for i in range(env.num_envs):
-            root = f"/World/envs/env_{i}/"
-            ids.append([
-                s
-                for s, label in enumerate(labels)
-                if label.startswith(root) and any(label[len(root) :].startswith(p) for p in patterns)
-            ])
-        assert ids[0] and all(len(x) == len(ids[0]) for x in ids), "shape-label patterns matched no / uneven shapes"
-        return torch.tensor(ids, device=env.device)
-
-    def __call__(self, env, env_ids, patterns=WARP_COLOR_SURFACES, color_range=(0.0, 1.0)):
-        import warp as wp
-        from isaaclab_newton.physics import NewtonManager
-
-        if self._ids is None:
-            self._ids = self._shape_ids(env, patterns)
-        env_ids = torch.arange(env.num_envs, device=env.device) if env_ids is None else env_ids.to(env.device)
-        ids = self._ids[env_ids].reshape(-1)
-        colors = wp.to_torch(NewtonManager.get_model().shape_color)
-        colors[ids] = torch.empty(len(ids), 3, device=colors.device).uniform_(*color_range)
-
-
 class randomize_camera_world_pose(ManagerTermBase):
     """Camera pose jitter through the sensor (``Camera.set_world_poses``), which every renderer sees: the USD-prim edit of
     ``randomize_tiled_cameras`` never reaches Newton Warp, whose static cameras render from the pose cached at startup.
@@ -758,29 +529,6 @@ class offset_newton_visual_shapes(ManagerTermBase):
         self._done = True
 
 
-def add_warp_visual_events(cfg) -> None:
-    """The Warp-renderable part of ``add_full_visual_events``: random solid colors on the same surfaces (redrawn on
-    each reset and every 4 s) plus the side camera pose jitter set through the sensor. No textures, HDRI, focal or wrist
-    jitter (Warp has no env-map lighting, builds its camera rays once from env 0's focal length, and re-derives the
-    moving wrist camera's pose from the gripper link every step)."""
-    from .data_collection_rgb_cfg import RGBEventCfg
-
-    cfg.events.warp_colors_reset = EventTerm(func=randomize_newton_shape_colors, mode="reset")
-    cfg.events.warp_colors_interval = EventTerm(
-        func=randomize_newton_shape_colors, mode="interval", interval_range_s=(4.0, 4.0)
-    )
-    side = RGBEventCfg().randomize_side_camera.params
-    cfg.events.randomize_side_camera = EventTerm(
-        func=randomize_camera_world_pose,
-        mode="reset",
-        params={
-            "sensor_name": "side_camera",
-            "position_deltas": side["position_deltas"],
-            "euler_deltas": side["euler_deltas"],
-        },
-    )
-
-
 @configclass
 class Ur5eRobotiq2f85RelCartesianOSCVisionDino3Cfg(Ur5eRobotiq2f85RelCartesianOSCVisionDinoCfg):
     """The DINO task with RGB 128x128 cameras and a timm DINOv3 backbone (ViT-S/16 by default; 8x8 patches)."""
@@ -802,25 +550,6 @@ class Ur5eRobotiq2f85RelCartesianOSCVisionDino3FinetuneCfg(Ur5eRobotiq2f85RelCar
     def __post_init__(self):
         super().__post_init__()
         apply_max_sysid(self)
-
-
-@configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionDino3VisRandCfg(Ur5eRobotiq2f85RelCartesianOSCVisionDino3Cfg):
-    """DINOv3 training task with the in-distribution RGB visual randomization (textures/colors on robot mount, fingers,
-    peg, hole, table, curtains + HDRI dome light); RTX only. Camera pose/focal jitter is left out."""
-
-    def __post_init__(self):
-        super().__post_init__()
-        add_train_visual_events(self)
-
-
-@configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionDino3OODCfg(Ur5eRobotiq2f85RelCartesianOSCVisionDino3Cfg):
-    """Eval-only: the DINOv3 task plus the OOD visual randomization of ``Ur5eRobotiq2f85RelCartesianOSCVisionDinoOODCfg``."""
-
-    def __post_init__(self):
-        super().__post_init__()
-        add_ood_visual_events(self)
 
 
 WRIST_SIDE = ("side_camera", "wrist_camera")
@@ -873,29 +602,6 @@ class Ur5eRobotiq2f85RelCartesianOSCVisionDino3WristSideCfg(Ur5eRobotiq2f85RelCa
 
 
 @configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionDino3WristSideWarpRandCfg(
-    Ur5eRobotiq2f85RelCartesianOSCVisionDino3WristSideCfg
-):
-    """DINOv3 side + wrist task with the Warp-renderable visual randomization (``add_warp_visual_events``)."""
-
-    def __post_init__(self):
-        super().__post_init__()
-        add_warp_visual_events(self)
-
-
-@configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionDino3WristSideVisRandCfg(
-    Ur5eRobotiq2f85RelCartesianOSCVisionDino3WristSideCfg
-):
-    """DINOv3 side + wrist task with the RTX visual randomization of the pixel finetunes (``add_full_visual_events``,
-    training subset); RTX only."""
-
-    def __post_init__(self):
-        super().__post_init__()
-        add_full_visual_events(self, subset=True)
-
-
-@configclass
 class Ur5eRobotiq2f85RelCartesianOSCVisionDino3WristSideFrontCfg(Ur5eRobotiq2f85RelCartesianOSCVisionDino3Cfg):
     """DINOv3 task on the unzoomed front + side + wrist cameras."""
 
@@ -917,40 +623,6 @@ class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidCfg(
     def __post_init__(self):
         super().__post_init__()
         apply_max_sysid(self)
-
-
-@configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidVisRandCfg(
-    Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidCfg
-):
-    """The side + wrist max-sysid task with the in-distribution RGB visual randomization (``add_train_visual_events``);
-    RTX only."""
-
-    def __post_init__(self):
-        super().__post_init__()
-        add_train_visual_events(self)
-
-
-@configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidVisRandEpCfg(
-    Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidCfg
-):
-    """The side + wrist max-sysid task with the visual randomization redrawn once per episode per env
-    (``add_train_visual_events(per_episode=True)``); RTX only."""
-
-    def __post_init__(self):
-        super().__post_init__()
-        add_train_visual_events(self, per_episode=True)
-
-
-@configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACOODCfg(Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACCfg):
-    """Eval-only: the pixel FlashSAC task plus the OOD visual randomization of
-    ``Ur5eRobotiq2f85RelCartesianOSCVisionDinoOODCfg``; RTX only."""
-
-    def __post_init__(self):
-        super().__post_init__()
-        add_ood_visual_events(self)
 
 
 def stacked_rgb_image(env, sensor_cfgs: list[SceneEntityCfg]) -> torch.Tensor:
@@ -1003,18 +675,6 @@ class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxCfg(
 
 
 @configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxVisRandFullCfg(
-    Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxCfg
-):
-    """The side + wrist max-sysid aux task with the full original RGB randomization (``add_full_visual_events``); RTX
-    only."""
-
-    def __post_init__(self):
-        super().__post_init__()
-        add_full_visual_events(self)
-
-
-@configclass
 class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBCfg(
     Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxCfg
 ):
@@ -1023,53 +683,6 @@ class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBCfg(
     def __post_init__(self):
         super().__post_init__()
         self.observations.image.image.func = stacked_rgb_image
-
-
-@configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidRGBVisRandCfg(
-    Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidRGBCfg
-):
-    """The side + wrist max-sysid RGB task with the original RGB randomization on the training subset
-    (``add_full_visual_events(subset=True)``: textures / HDRI every 4 s, side + wrist camera jitter); RTX only."""
-
-    def __post_init__(self):
-        super().__post_init__()
-        add_full_visual_events(self, subset=True)
-
-
-@configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBVisRandCfg(
-    Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBCfg
-):
-    """The side + wrist max-sysid aux RGB task with the original RGB randomization on the training subset
-    (``add_full_visual_events(subset=True)``); RTX only."""
-
-    def __post_init__(self):
-        super().__post_init__()
-        add_full_visual_events(self, subset=True)
-
-
-@configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBWarpRandCfg(
-    Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBCfg
-):
-    """The side + wrist max-sysid aux RGB task with the Warp-renderable visual randomization (``add_warp_visual_events``:
-    random surface colors + camera pose jitter), for Newton + Warp pretraining."""
-
-    def __post_init__(self):
-        super().__post_init__()
-        add_warp_visual_events(self)
-
-
-@configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBWarpRandPerStepCfg(
-    Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBWarpRandCfg
-):
-    """The WarpRand task with the Warp colours redrawn on every env step instead of every 4 s."""
-
-    def __post_init__(self):
-        super().__post_init__()
-        self.events.warp_colors_interval.interval_range_s = (0.0, 0.0)
 
 
 def apply_real_camera_calibration(cfg) -> None:
@@ -1097,33 +710,6 @@ def apply_real_camera_calibration(cfg) -> None:
     )
 
 
-def _reapply_event_term(env, env_ids, term_name: str) -> None:
-    """Re-apply another event term with its own params (same instance: for ``matched_appearance``, same bindings and
-    base colours)."""
-    term = env.event_manager.get_term_cfg(term_name)
-    term.func(env, env_ids, **term.params)
-
-
-def add_visual_rand_interval(cfg, interval_s: float) -> None:
-    """Also re-draw the v4 look and the side + wrist camera jitter every ``interval_s`` (0: every env step), on top of
-    the per-reset draws."""
-    cfg.events.matched_appearance_interval = EventTerm(
-        func=_reapply_event_term,
-        mode="interval",
-        interval_range_s=(interval_s, interval_s),
-        params={"term_name": "matched_appearance"},
-    )
-    for name in ("randomize_side_camera", "randomize_wrist_camera"):
-        term = getattr(cfg.events, name)
-        setattr(
-            cfg.events,
-            f"{name}_interval",
-            EventTerm(
-                func=term.func, mode="interval", interval_range_s=(interval_s, interval_s), params=dict(term.params)
-            ),
-        )
-
-
 class randomize_camera_focal_length_sensor(ManagerTermBase):
     """Focal-length jitter on the sensor's intrinsic matrices, which the Newton renderer reads per world every frame
     (the USD-attribute edit of ``randomize_camera_focal_length`` only reaches RTX)."""
@@ -1145,10 +731,24 @@ class randomize_camera_focal_length_sensor(ManagerTermBase):
         k[env_ids, 1, 1] = self._base[1][env_ids] * scale
 
 
-def _redraw_rtx_look(env, env_ids, term_name: str) -> None:
-    """Interval redraw of the ``rtx_look`` term (its reset call only draws an env once, as the RTX task does)."""
-    term = env.event_manager.get_term_cfg(term_name)
-    term.func(env, env_ids, **{**term.params, "redraw": True})
+def _redraw_visuals(env, env_ids, term_names: list[str]) -> None:
+    """Interval redraw of the visual randomization: the ``rtx_look`` term (its reset call only draws an env once) and
+    the camera jitter terms."""
+    for name in term_names:
+        term = env.event_manager.get_term_cfg(name)
+        params = {**term.params, "redraw": True} if name == "rtx_look" else term.params
+        term.func(env, env_ids, **params)
+
+
+RTX_LOOK_EVENTS = (
+    "rtx_look",
+    "lower_table_mat",
+    "randomize_side_camera",
+    "randomize_wrist_camera",
+    "randomize_side_camera_focal_length",
+    "randomize_wrist_camera_focal_length",
+    "visual_rand_interval",
+)
 
 
 # The OmniReset RGB collection's lighting as it renders in RTX: the UR5e USD's per-env white dome lights dominate and the
@@ -1164,13 +764,15 @@ def add_rtx_look(cfg, randomize: bool = False, interval_s: float | None = None, 
     RTX: one-bounce path lighting under a white dome (7000) plus the sky map (1000), OmniPBR materials, ACES at
     +0.45 stops, and the real-fitted side + wrist cameras. ``randomize`` adds the RTX randomization
     (``mdp.rtx_look.RandomizeRtxLook``: the same textures, HDRIs and ranges) and the camera pose / focal jitter, on
-    reset and every ``interval_s``."""
+    reset and every ``interval_s`` (one ``visual_rand_interval`` event). Replaces any look set by an earlier call."""
     from pathlib import Path
 
     from uwlab.utils.newton_warp_renderer_cfg import UWLabNewtonWarpRendererCfg
 
     from ...mdp.rtx_look import RandomizeRtxLook
 
+    for name in RTX_LOOK_EVENTS:
+        setattr(cfg.events, name, None)
     for name in ("side_camera", "wrist_camera"):
         camera = getattr(cfg.scene, name)
         camera.renderer_cfg = UWLabNewtonWarpRendererCfg(
@@ -1224,34 +826,12 @@ def add_rtx_look(cfg, randomize: bool = False, interval_s: float | None = None, 
         params={"sensor_name": "wrist_camera", "focal_length_range": (27.03, 29.03)},
     )
     if interval_s is not None:
-        cfg.events.rtx_look_interval = EventTerm(
-            func=_redraw_rtx_look,
+        cfg.events.visual_rand_interval = EventTerm(
+            func=_redraw_visuals,
             mode="interval",
             interval_range_s=(interval_s, interval_s),
-            params={"term_name": "rtx_look"},
+            params={"term_names": ["rtx_look", "randomize_side_camera", "randomize_wrist_camera"]},
         )
-        for name in ("randomize_side_camera", "randomize_wrist_camera"):
-            term = getattr(cfg.events, name)
-            setattr(
-                cfg.events,
-                f"{name}_interval",
-                EventTerm(
-                    func=term.func, mode="interval", interval_range_s=(interval_s, interval_s), params=dict(term.params)
-                ),
-            )
-
-
-@configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsCfg(
-    Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBCfg
-):
-    """The RTX RealCam GlobalDome7k look without visual randomization, on the Newton renderer (``add_rtx_look``);
-    19-D ArmJoints ``vision_state``."""
-
-    def __post_init__(self):
-        super().__post_init__()
-        self.observations.vision_state.joint_pos = arm_joint_pos_obs()
-        add_rtx_look(self)
 
 
 @configclass
@@ -1316,16 +896,26 @@ class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArm
 
 
 @configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsDino3TailORLightCfg(
+class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACVisRandCfg(
     Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsDino3TailCfg
 ):
-    """Dino3Tail under the OmniReset-matched lighting (``OR_LIGHTING``: sky-lit, point-sun shadows)."""
+    """FlashSAC vision task: RtxLook + ORLight on the UWLab renderer (Warp / OptiX), randomized (textures, HDRIs,
+    lighting, camera pose and focal length) on reset and every 4 s. Override the redraw with
+    ``env.events.visual_rand_interval.interval_range_s=[T,T]`` (``[0,0]``: every step) or
+    ``env.events.visual_rand_interval=null`` (reset only)."""
 
     def __post_init__(self):
         super().__post_init__()
-        self.events.rtx_look.params.update(OR_LIGHTING)
-        for cam in (self.scene.side_camera, self.scene.wrist_camera):
-            cam.renderer_cfg = cam.renderer_cfg.replace(**OR_LIGHTING_RENDER)
+        add_rtx_look(self, randomize=True, interval_s=4.0, or_lighting=True)
+
+
+@configclass
+class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACNoVisRandCfg(Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACVisRandCfg):
+    """The FlashSAC vision task with the RtxLook + ORLight look and no visual randomization."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        add_rtx_look(self, randomize=False, or_lighting=True)
 
 
 @configclass
@@ -1386,9 +976,7 @@ class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArm
 
 
 @configclass
-class Ur5eRobotiq2f85RelCartesianOSCVisionRoundTrunkCfg(
-    Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACWristSideSysidAuxRGBRtxLookArmJointsVisRand4sExpertEnvsDino3TailORLightCfg
-):
+class Ur5eRobotiq2f85RelCartesianOSCVisionRoundTrunkCfg(Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACVisRandCfg):
     """Dino3Tail-ORLight on FurnitureBench round-table trunk (round leg into the table top), matched to its PhysX state
     expert (``State-Finetune-v0`` with sysid / OSC-gain randomization and the action scale frozen at full progress):
     43-D expert obs, 1.0 rad pose-error clip, 32 s episodes, 5-frame ``vision_state``. Run on PhysX (no Newton preset).
