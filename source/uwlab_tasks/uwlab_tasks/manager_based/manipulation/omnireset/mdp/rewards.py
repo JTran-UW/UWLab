@@ -186,15 +186,6 @@ def action_l2_clamped(env: ManagerBasedRLEnv) -> torch.Tensor:
     return torch.clamp(torch.sum(torch.square(env.action_manager.action), dim=1), 0, 1e4)
 
 
-def action_l1_arm_normalized(env: ManagerBasedRLEnv) -> torch.Tensor:
-    """Sum of |arm action| (first 6 dims, gripper excluded) in the policy's normalized units (+-1 = action bound)."""
-    arm = env.action_manager.action[:, :6]
-    scale = getattr(env, "_action_scale", None)
-    if scale is not None:
-        arm = arm / scale[:6]
-    return torch.clamp(arm.abs().sum(dim=1), 0, 1e4)
-
-
 def action_rate_l2_clamped(env: ManagerBasedRLEnv) -> torch.Tensor:
     """Penalize the rate of change of the actions using L2 squared kernel."""
     return torch.clamp(

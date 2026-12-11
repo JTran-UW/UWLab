@@ -116,7 +116,7 @@ def rpy_to_matrix_torch(rpy: torch.Tensor) -> torch.Tensor:
 # ============================================================================
 
 
-def compute_jacobian_analytical_legacy(joint_angles: torch.Tensor, device: str = "cuda") -> torch.Tensor:
+def compute_jacobian_analytical(joint_angles: torch.Tensor, device: str = "cuda") -> torch.Tensor:
     """Compute geometric Jacobian using calibrated kinematics (batched).
 
     Computes to wrist_3_link frame origin (NOT COM), matching real robot code.
@@ -174,92 +174,6 @@ def compute_jacobian_analytical_legacy(joint_angles: torch.Tensor, device: str =
         T = torch.bmm(T_joint_frame, T_joint_rot)
 
     # Rotate from base_link_inertia to base_link (REP-103)
-    R_180Z_batch = R_180Z_dev.unsqueeze(0).repeat(N, 1, 1)
-    J[:, :3, :] = torch.bmm(R_180Z_batch, J[:, :3, :])
-    J[:, 3:, :] = torch.bmm(R_180Z_batch, J[:, 3:, :])
-    return J
-
-
-_FIXED_TRANSFORMS: dict[str, torch.Tensor] = {}
-
-
-def _fixed_joint_transforms(device: str) -> torch.Tensor:
-    """(6, 4, 4) constant joint-origin transforms from the calibration, built once per device (the same ops as the
-    per-call construction in compute_jacobian_analytical_legacy, so the values are identical)."""
-    key = str(torch.device(device))
-    T_all = _FIXED_TRANSFORMS.get(key)
-    if T_all is None:
-        cal = _load_calibration()
-        xyz_all = cal["joints_xyz"].to(device)
-        rpy_all = cal["joints_rpy"].to(device)
-        mats = []
-        for i in range(6):
-            T_fixed = torch.eye(4, device=device, dtype=torch.float32)
-            T_fixed[:3, :3] = rpy_to_matrix_torch(rpy_all[i])
-            T_fixed[:3, 3] = xyz_all[i]
-            mats.append(T_fixed)
-        T_all = torch.stack(mats)
-        _FIXED_TRANSFORMS[key] = T_all
-    return T_all
-
-
-def compute_jacobian_analytical(joint_angles: torch.Tensor, device: str = "cuda") -> torch.Tensor:
-    """Compute geometric Jacobian using calibrated kinematics (batched); same result as
-    compute_jacobian_analytical_legacy (UWLAB_JACOBIAN_LEGACY=1 selects it) with the constant joint-origin transforms
-    cached and a single pass over the chain (the same matrix products in the same order).
-
-    Computes to wrist_3_link frame origin (NOT COM), matching real robot code.
-
-    Args:
-        joint_angles: (N, 6) joint angles in radians.
-    Returns:
-        J: (N, 6, 6) Jacobian [linear; angular].
-    """
-    if os.environ.get("UWLAB_JACOBIAN_LEGACY") == "1":
-        return compute_jacobian_analytical_legacy(joint_angles, device=device)
-    if os.environ.get("UWLAB_JACOBIAN_CHECK") == "1":  # debug: both versions on every call, must agree bit for bit
-        J_new = _compute_jacobian_cached(joint_angles, device)
-        J_old = compute_jacobian_analytical_legacy(joint_angles, device=device)
-        _JAC_CHECK["calls"] += 1
-        _JAC_CHECK["rows"] += joint_angles.shape[0]
-        if not torch.equal(J_new, J_old):
-            _JAC_CHECK["mismatch"] += 1
-            _JAC_CHECK["max_abs"] = max(_JAC_CHECK["max_abs"], float((J_new - J_old).abs().max()))
-        if _JAC_CHECK["calls"] % 500 == 0:
-            print(f"[jacobian check] {_JAC_CHECK}", flush=True)
-        return J_new
-    return _compute_jacobian_cached(joint_angles, device)
-
-
-_JAC_CHECK = {"calls": 0, "rows": 0, "mismatch": 0, "max_abs": 0.0}
-
-
-def _compute_jacobian_cached(joint_angles: torch.Tensor, device: str) -> torch.Tensor:
-    N = joint_angles.shape[0]
-    T_fixed_all = _fixed_joint_transforms(device)
-    R_180Z_dev = R_180Z.to(device)
-
-    z_axes, origins = [], []
-    T = torch.eye(4, device=device, dtype=torch.float32).unsqueeze(0).repeat(N, 1, 1)
-    for i in range(6):
-        T_joint_frame = torch.bmm(T, T_fixed_all[i].unsqueeze(0).repeat(N, 1, 1))
-        z_axes.append(T_joint_frame[:, :3, 2])
-        origins.append(T_joint_frame[:, :3, 3])
-        theta = joint_angles[:, i]
-        ct, st = torch.cos(theta), torch.sin(theta)
-        T_joint = torch.eye(4, device=device, dtype=torch.float32).unsqueeze(0).repeat(N, 1, 1)
-        T_joint[:, 0, 0] = ct
-        T_joint[:, 0, 1] = -st
-        T_joint[:, 1, 0] = st
-        T_joint[:, 1, 1] = ct
-        T = torch.bmm(T_joint_frame, T_joint)
-    p_ee = T[:, :3, 3]
-
-    J = torch.zeros(N, 6, 6, device=device, dtype=torch.float32)
-    for i in range(6):
-        J[:, :3, i] = torch.cross(z_axes[i], p_ee - origins[i], dim=1)
-        J[:, 3:, i] = z_axes[i]
-
     R_180Z_batch = R_180Z_dev.unsqueeze(0).repeat(N, 1, 1)
     J[:, :3, :] = torch.bmm(R_180Z_batch, J[:, :3, :])
     J[:, 3:, :] = torch.bmm(R_180Z_batch, J[:, 3:, :])

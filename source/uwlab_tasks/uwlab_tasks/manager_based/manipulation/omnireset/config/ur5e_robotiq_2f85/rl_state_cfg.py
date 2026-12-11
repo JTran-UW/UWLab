@@ -31,16 +31,6 @@ from uwlab_tasks.manager_based.manipulation.omnireset.config.ur5e_robotiq_2f85.a
 )
 
 from ... import mdp as task_mdp
-from .physics_presets import (
-    OmniResetPhysicsCfg,
-    abnormal_robot_penalty,
-    abnormal_robot_termination,
-    joint_pos_obs,
-    newton_equality_solref_event,
-    object_spawn_cfg,
-    omnireset_dataset_dir,
-    peghole_usd_path,
-)
 
 
 @configclass
@@ -51,7 +41,7 @@ class RlStateSceneCfg(InteractiveSceneCfg):
 
     insertive_object: RigidObjectCfg = RigidObjectCfg(
         prim_path="{ENV_REGEX_NS}/InsertiveObject",
-        spawn=object_spawn_cfg(
+        spawn=sim_utils.UsdFileCfg(
             usd_path=f"{UWLAB_CLOUD_ASSETS_DIR}/Props/Custom/Peg/peg.usd",
             scale=(1, 1, 1),
             rigid_props=sim_utils.RigidBodyPropertiesCfg(
@@ -68,7 +58,7 @@ class RlStateSceneCfg(InteractiveSceneCfg):
     receptive_object: RigidObjectCfg = RigidObjectCfg(
         prim_path="{ENV_REGEX_NS}/ReceptiveObject",
         spawn=sim_utils.UsdFileCfg(
-            usd_path=peghole_usd_path(),
+            usd_path=f"{UWLAB_CLOUD_ASSETS_DIR}/Props/Custom/PegHole/peg_hole.usd",
             scale=(1, 1, 1),
             rigid_props=sim_utils.RigidBodyPropertiesCfg(
                 solver_position_iteration_count=4,
@@ -125,8 +115,6 @@ class BaseEventCfg:
     """
 
     robot_wrist_armature = None
-
-    newton_equality_solref = newton_equality_solref_event()
 
     # mode: startup (randomize dynamics)
     robot_material = EventTerm(
@@ -245,30 +233,6 @@ class BaseEventCfg:
     # mode: reset
     reset_everything = EventTerm(func=task_mdp.reset_scene_to_default, mode="reset", params={})
 
-    # Declared last in the base events; negative = disabled (float sentinel: update_class_from_dict rejects a float
-    # override of None). Override scalars from the CLI to turn any task into a dynamics-gap benchmark, e.g.
-    #   env.events.dynamics_gap.params.osc_kp_xyz_scale=1.5
-    dynamics_gap = EventTerm(
-        func=task_mdp.apply_dynamics_gap,
-        mode="reset",
-        params={
-            "peg_mass": -1.0,
-            "socket_mass": -1.0,
-            "table_mass_scale": -1.0,
-            "robot_mass_scale": -1.0,
-            "peg_friction": -1.0,
-            "socket_friction": -1.0,
-            "table_friction": -1.0,
-            "robot_friction": -1.0,
-            "gripper_stiffness_scale": -1.0,
-            "gripper_damping_scale": -1.0,
-            "osc_kp_xyz_scale": -1.0,
-            "osc_kp_rpy_scale": -1.0,
-            "osc_damping_ratio_xyz_scale": -1.0,
-            "osc_damping_ratio_rpy_scale": -1.0,
-        },
-    )
-
 
 @configclass
 class TrainEventCfg(BaseEventCfg):
@@ -278,7 +242,7 @@ class TrainEventCfg(BaseEventCfg):
         func=task_mdp.MultiResetManager,
         mode="reset",
         params={
-            "dataset_dir": omnireset_dataset_dir(),
+            "dataset_dir": f"{UWLAB_CLOUD_ASSETS_DIR}/Datasets/OmniReset_isaaclab3",
             "reset_types": [
                 "ObjectAnywhereEEAnywhere",
                 "ObjectRestingEEGrasped",
@@ -299,7 +263,7 @@ class TrainEvalEventCfg(BaseEventCfg):
         func=task_mdp.MultiResetManager,
         mode="reset",
         params={
-            "dataset_dir": omnireset_dataset_dir(),
+            "dataset_dir": f"{UWLAB_CLOUD_ASSETS_DIR}/Datasets/OmniReset_isaaclab3",
             "reset_types": ["ObjectAnywhereEEAnywhere"],
             "probs": [1.0],
             "success": "env.reward_manager.get_term_cfg('progress_context').func.success",
@@ -343,7 +307,7 @@ class FinetuneEvalEventCfg(BaseEventCfg):
         func=task_mdp.MultiResetManager,
         mode="reset",
         params={
-            "dataset_dir": omnireset_dataset_dir(),
+            "dataset_dir": f"{UWLAB_CLOUD_ASSETS_DIR}/Datasets/OmniReset_isaaclab3",
             "reset_types": ["ObjectAnywhereEEAnywhere"],
             "probs": [1.0],
             "success": "env.reward_manager.get_term_cfg('progress_context').func.success",
@@ -414,7 +378,7 @@ class ObservationsCfg:
 
         prev_actions = ObsTerm(func=task_mdp.last_action)
 
-        joint_pos = joint_pos_obs()
+        joint_pos = ObsTerm(func=task_mdp.joint_pos)
 
         end_effector_pose = ObsTerm(
             func=task_mdp.target_asset_pose_in_root_asset_frame,
@@ -467,7 +431,7 @@ class ObservationsCfg:
 
         prev_actions = ObsTerm(func=task_mdp.last_action)
 
-        joint_pos = joint_pos_obs()
+        joint_pos = ObsTerm(func=task_mdp.joint_pos)
 
         end_effector_pose = ObsTerm(
             func=task_mdp.target_asset_pose_in_root_asset_frame,
@@ -577,8 +541,6 @@ class RewardsCfg:
 
     action_magnitude = RewTerm(func=task_mdp.action_l2_clamped, weight=-1e-4)
 
-    action_l1_arm = RewTerm(func=task_mdp.action_l1_arm_normalized, weight=0.0)
-
     action_rate = RewTerm(func=task_mdp.action_rate_l2_clamped, weight=-1e-3)
 
     joint_vel = RewTerm(
@@ -587,7 +549,7 @@ class RewardsCfg:
         params={"asset_cfg": SceneEntityCfg("robot", joint_names=["shoulder.*", "elbow.*", "wrist.*"])},
     )
 
-    abnormal_robot = abnormal_robot_penalty()
+    abnormal_robot = RewTerm(func=task_mdp.abnormal_robot_state, weight=-100.0)
 
     # task rewards
 
@@ -622,7 +584,7 @@ class TerminationsCfg:
 
     time_out = DoneTerm(func=task_mdp.time_out, time_out=True)
 
-    abnormal_robot = abnormal_robot_termination()
+    abnormal_robot = DoneTerm(func=task_mdp.abnormal_robot_state)
 
 
 @configclass
@@ -669,7 +631,7 @@ class NoCurriculumsCfg:
 def make_insertive_object(usd_path: str):
     return RigidObjectCfg(
         prim_path="{ENV_REGEX_NS}/InsertiveObject",
-        spawn=object_spawn_cfg(
+        spawn=sim_utils.UsdFileCfg(
             usd_path=usd_path,
             scale=(1, 1, 1),
             rigid_props=sim_utils.RigidBodyPropertiesCfg(
@@ -736,7 +698,7 @@ variants = {
         ),
         "fbdesktop": make_receptive_object(f"{UWLAB_JTRAN_ASSETS_DIR}/Props/FurnitureBench/DeskTop/desk_top.usd"),
         "fbstoolseat": make_receptive_object(f"{UWLAB_JTRAN_ASSETS_DIR}/Props/FurnitureBench/StoolSeat/stool_seat.usd"),
-        "peghole": make_receptive_object(peghole_usd_path()),
+        "peghole": make_receptive_object(f"{UWLAB_CLOUD_ASSETS_DIR}/Props/Custom/PegHole/peg_hole.usd"),
         "plate": make_receptive_object(f"{UWLAB_CLOUD_ASSETS_DIR}/Props/Custom/Plate/plate.usd"),
         "cube": make_receptive_object(f"{UWLAB_CLOUD_ASSETS_DIR}/Props/Custom/ReceptiveCube/receptive_cube.usd"),
         "wall": make_receptive_object(f"{UWLAB_CLOUD_ASSETS_DIR}/Props/Custom/Wall/wall.usd"),
@@ -780,7 +742,6 @@ class Ur5eRobotiq2f85RlStateCfg(ManagerBasedRLEnvCfg):
             gpu_max_rigid_patch_count=2**23,
             gpu_collision_stack_size=2**31,
         )
-        self.sim.physics = OmniResetPhysicsCfg(default=self.sim.physics)
 
         self.sim.use_newton_actuators = False
 
