@@ -134,7 +134,8 @@ class OmniReset_FlashSACVisionRunnerCfg(OmniReset_FlashSACRGB4096SysidAuxRunnerC
         alg.encoder_backbone_lr_scale = preset(default=0.1, resnet_frozen=0.0, resnet=0.1, dino_map=0.1)
         alg.image_group = preset(default="image", dino_map="dino_tokens")
         alg.buffer_obs_dtype = preset(default={"image": "uint8"}, dino_map={"dino_tokens": "float16"})
-        alg.image_aug = preset(default=alg.image_aug, dino_map=False)  # dino_map: augmented in the env, before DINO
+        alg.image_aug = preset(default=True, dino_map=False)  # dino_map: augmented in the env, before DINO
+        alg.aux_head, alg.aux_weight = "mlp", 0.1
         alg.map_queries = 8
         alg.replay_audit_every = preset(default=alg.replay_audit_every, dino_map=0)
         alg.replay_buffer_size = preset(default=alg.replay_buffer_size, dino_map=300_000)

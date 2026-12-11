@@ -639,6 +639,7 @@ def add_rtx_look(cfg, randomize: bool = False, interval_s: float | None = None, 
     for name in ("side_camera", "wrist_camera"):
         camera = getattr(cfg.scene, name)
         camera.renderer_cfg = UWLabNewtonWarpRendererCfg(
+            backend="optix",
             enable_patches=True,
             enable_textures=True,
             enable_shadows=False,
@@ -731,11 +732,18 @@ class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACVisRandCfg(
     lighting, camera pose and focal length) on reset and every 4 s. Override the redraw with
     ``env.events.visual_rand_interval.interval_range_s=[T,T]`` (``[0,0]``: every step) or
     ``env.events.visual_rand_interval=null`` (reset only). Encoder: wide CNN on 64 px side + wrist RGB by default;
-    ``presets=resnet_frozen|resnet|dino_map`` (see ``OmniReset_FlashSACVisionRunnerCfg``)."""
+    ``presets=resnet_frozen|resnet|dino_map`` (see ``OmniReset_FlashSACVisionRunnerCfg``). Renders with OptiX
+    (``UWLAB_NEWTON_RENDER_BACKEND=warp`` for the Warp BVH). Sparse success reward, (5 cm, 0.3 rad) pose-error clip.
+    Expert envs are off: enable with ``env.events.reset_from_reset_states.params.expert_env_every=<k>`` plus
+    ``agent.algorithm.expert_policy_checkpoint=<ckpt>``."""
 
     def __post_init__(self):
         super().__post_init__()
         add_rtx_look(self, randomize=True, interval_s=4.0, or_lighting=True)
+        self.rewards.ee_asset_distance = None
+        self.rewards.dense_success_reward = None
+        self.actions.arm.pose_error_clip = (0.05, 0.3)
+        self.events.reset_from_reset_states.params["expert_env_every"] = 0
         # dino_map: frozen DINOv3 patch tokens at 128 px in place of the image (augmented here, before DINO)
         dino = VisionDinoTokensObsCfg()
         dino.tokens.params.update(
