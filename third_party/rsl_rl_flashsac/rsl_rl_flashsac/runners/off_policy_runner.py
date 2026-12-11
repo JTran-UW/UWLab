@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import time
 import torch
@@ -60,7 +61,10 @@ class OffPolicyRunner(OnPolicyRunner):
         alg_class: type[FlashSAC] = resolve_callable(self.cfg["algorithm"]["class_name"])  # type: ignore
         self.alg = alg_class.construct_algorithm(obs, self.env, self.cfg, self.device)
 
-        # Create the logger
+        # Create the logger; extras_episode_window needs a patched rsl_rl Logger (stock rsl_rl logs per iteration)
+        logger_kwargs = {}
+        if "extras_episode_window" in inspect.signature(Logger.__init__).parameters:
+            logger_kwargs["extras_episode_window"] = self.cfg.get("extras_episode_window", self.env.num_envs)
         self.logger = Logger(
             log_dir=log_dir,
             cfg=self.cfg,
@@ -71,7 +75,7 @@ class OffPolicyRunner(OnPolicyRunner):
             gpu_global_rank=self.gpu_global_rank,
             device=self.device,
             # one env step per iteration: average episode extras over the last num_envs finished episodes
-            extras_episode_window=self.cfg.get("extras_episode_window", self.env.num_envs),
+            **logger_kwargs,
         )
 
         self.current_learning_iteration = 0
