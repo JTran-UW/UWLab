@@ -7,7 +7,7 @@ from isaaclab.utils import configclass
 from isaaclab_flashsac.rl_cfg import FlashSACActorCfg, FlashSACCriticCfg, FlashSACRunnerCfg
 from isaaclab_tasks.utils import preset
 
-from uwlab_rl.flashsac import FlashSACDemoAlgorithmCfg, FlashSACRGBAlgorithmCfg
+from uwlab_rl.flashsac import FlashSACRGBAlgorithmCfg
 
 # per action dim: the Newton symmetric PPO expert's p99 |action| (x y z rx ry rz gripper), so ~1% of it clips
 EXPERT_P99_ACTION_BOUNDS = (4.77, 8.78, 8.01, 12.78, 14.39, 9.16, 8.89)
@@ -51,50 +51,6 @@ class FlashSACRGBBaseRunnerCfg(FlashSACRunnerCfg):
         use_amp=False,
         expert_ratio=0.2,
     )
-
-
-@configclass
-class FlashSACStateBaseRunnerCfg(FlashSACRGBBaseRunnerCfg):
-    """The base FlashSAC-RGB recipe on state observations."""
-
-    obs_groups = {"actor": ["policy"], "critic": ["critic"]}
-    algorithm = FlashSACDemoAlgorithmCfg(
-        replay_buffer_size=1_024_000,
-        buffer_min_length=10_240,
-        num_learning_epochs=1,
-        num_mini_batches=16,
-        mini_batch_size=1024,
-        learning_rate_init=3e-4,
-        learning_rate_peak=3e-4,
-        learning_rate_end=1.5e-4,
-        learning_rate_warmup_steps=0,
-        actor_update_period=2,
-        critic_target_update_tau=0.01,
-        temp_initial_value=0.01,
-        temp_target_sigma=0.15,
-        gamma=0.97,
-        n_steps=3,
-        normalize_reward=False,
-        use_amp=False,
-        expert_ratio=0.2,
-    )
-
-
-@configclass
-class OmniReset_FlashSACStateRunnerCfg(FlashSACStateBaseRunnerCfg):
-    """Control: the FlashSAC state recipe unchanged except gamma 0.99, 5% expert demos and per-dim action bounds.
-
-    Set ``agent.algorithm.expert_buffer_path``; collect it with scripts/tools/collect_flashsac_expert_buffer.py.
-    """
-
-    experiment_name = "ur5e_robotiq_2f85_omnireset_flashsac_state"
-    obs_groups = {"actor": ["policy"], "critic": ["critic"]}
-    action_bound_scale = EXPERT_P99_ACTION_BOUNDS
-
-    def __post_init__(self):
-        super().__post_init__()
-        self.algorithm.gamma = 0.99
-        self.algorithm.expert_ratio = 0.05
 
 
 @configclass
