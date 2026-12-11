@@ -1057,8 +1057,6 @@ class FlashSACRGB(FlashSACDemo):
         """The expert's (heteroscedastic Gaussian, env units) action distribution in the actor's pre-tanh space:
         mean_u = atanh(normalized mean), std_u = normalized std / (1 - mean^2) (first order), floored per dim."""
         pol = self.expert_policy
-        if hasattr(pol, "teacher_u"):
-            return pol.teacher_u(expert_obs, self.expert_action_scale, self.expert_action_bias, self._bc_std_floor)
         pol.distribution.update(pol.mlp(pol.get_latent(expert_obs)))
         m = ((pol.output_mean - self.expert_action_bias) / self.expert_action_scale).clamp(-0.995, 0.995)
         std = pol.output_std / self.expert_action_scale / (1.0 - m * m)

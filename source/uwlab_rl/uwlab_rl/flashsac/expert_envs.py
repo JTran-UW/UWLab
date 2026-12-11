@@ -63,12 +63,7 @@ def attach_expert_envs(runner, env, task: str, device: str) -> None:
             raise ValueError("expert_policy_checkpoint needs reset_from_reset_states.params.expert_env_every > 0")
         # BC labels only: the expert labels every env's obs but drives none
         mask = torch.zeros(env.unwrapped.num_envs, dtype=torch.bool, device=env.unwrapped.device)
-    from .yanda_teacher import FlashSACBCTeacher, is_flashsac_bc_checkpoint
-
-    if is_flashsac_bc_checkpoint(checkpoint):
-        policy = FlashSACBCTeacher(checkpoint, alg.expert_obs_group, device)
-    else:
-        policy = load_expert_policy(env, task, alg.expert_policy_agent, checkpoint, device)
+    policy = load_expert_policy(env, task, alg.expert_policy_agent, checkpoint, device)
     alg.set_expert_envs(policy, mask.nonzero().flatten(), env.action_scale, env.action_bias)
     if getattr(alg, "critic_pick_every", 0) > 1 and hasattr(term, "set_bon_every"):
         term.set_bon_every(alg.critic_pick_every)

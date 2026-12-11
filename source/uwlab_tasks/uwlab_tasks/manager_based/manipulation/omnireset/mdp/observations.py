@@ -48,15 +48,6 @@ def target_asset_pose_in_root_asset_frame(
         return torch.cat([target_pos_b, axis_angle], dim=1)
     elif rotation_repr == "quat":
         return torch.cat([target_pos_b, target_quat_b], dim=1)
-    elif rotation_repr == "square_peg":
-        # yandaboa/UWLab-patrick-private encode_pose: even tensors of the axes, invariant to a square prism's 8 symmetries
-        rot = math_utils.matrix_from_quat(target_quat_b)
-        x, y, z = rot[..., 0], rot[..., 1], rot[..., 2]
-        idx2 = torch.combinations(torch.arange(3, device=rot.device), r=2, with_replacement=True)
-        idx4 = torch.combinations(torch.arange(3, device=rot.device), r=4, with_replacement=True)
-        axis_line = z[:, idx2].prod(dim=-1)
-        cross_section = x[:, idx4].prod(dim=-1) + y[:, idx4].prod(dim=-1)
-        return torch.cat([target_pos_b, axis_line, cross_section], dim=1)
     else:
         raise ValueError(f"Invalid rotation_repr: {rotation_repr}. Must be one of: 'quat', 'axis_angle'")
 
