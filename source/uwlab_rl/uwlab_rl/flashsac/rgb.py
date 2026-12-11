@@ -1805,10 +1805,10 @@ class FlashSACRGB(FlashSACDemo):
         if self.aux_head is not None:
             saved["aux_head_state_dict"] = self.aux_head.state_dict()
             saved["aux_optimizer_state_dict"] = self.aux_optimizer.state_dict()
+            saved["aux_normalizer"] = {"mean": self.aux_mean, "m2": self.aux_m2, "count": self.aux_count}
         if self.aux_encoder == "both":
             saved["actor_aux_head_state_dict"] = self._actor_aux_head.state_dict()
             saved["actor_aux_optimizer_state_dict"] = self._actor_aux_opt.state_dict()
-            saved["aux_normalizer"] = {"mean": self.aux_mean, "m2": self.aux_m2, "count": self.aux_count}
         saved["target_encoder_state_dict"] = self.target_encoder.state_dict()
         if self.actor_encoder is not None:
             saved["actor_encoder_state_dict"] = self.actor_encoder.state_dict()
