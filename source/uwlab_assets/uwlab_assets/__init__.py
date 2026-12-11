@@ -46,7 +46,7 @@ UWLAB_NEWTON_ASSETS_REPO = "https://huggingface.co/datasets/jtran-uw/uwlab-asset
 """HuggingFace dataset repository holding assets corrected for the Newton backend."""
 
 UWLAB_NEWTON_ASSETS_REVISION = "e55776463be1a6d2e3a3db5722e18da06841e2c6"  # branch newton
-"""Pinned commit of :data:`UWLAB_NEWTON_ASSETS_REPO`; its assets load on Newton and are unchanged on PhysX."""
+"""Pinned commit of :data:`UWLAB_NEWTON_ASSETS_REPO`; the vision tasks render its robot (Newton renderer)."""
 
 UWLAB_NEWTON_ASSETS_DIR = f"{UWLAB_NEWTON_ASSETS_REPO}/resolve/{UWLAB_NEWTON_ASSETS_REVISION}"
 

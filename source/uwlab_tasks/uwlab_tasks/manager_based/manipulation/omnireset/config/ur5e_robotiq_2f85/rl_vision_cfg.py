@@ -25,6 +25,7 @@ from isaaclab.sensors import CameraCfg
 from isaaclab.utils import configclass
 from isaaclab_tasks.utils import preset
 
+from uwlab_assets import UWLAB_NEWTON_ASSETS_DIR
 from uwlab_assets.robots.ur5e_robotiq_gripper import EXPLICIT_UR5E_ROBOTIQ_2F85
 from uwlab_assets.robots.ur5e_robotiq_gripper.kinematics import ARM_JOINT_NAMES
 
@@ -40,6 +41,12 @@ from .rl_state_cfg import (
     variants,
 )
 
+# the robot USD patched for the Newton renderer (HF branch newton); with the stock USD the inner fingers and
+# pads are missing from the renders
+VISION_ROBOT_USD = (
+    f"{UWLAB_NEWTON_ASSETS_DIR}/Robots/UniversalRobots/Ur5e2f85RobotiqGripperCalibratedNewton/"
+    "ur5e_robotiq_gripper_d415_mount_safety_calibrated.usd"
+)
 VISION_RES = 64
 VISION_HORIZON = 160
 DINO3_RES = 128
@@ -473,6 +480,7 @@ class Ur5eRobotiq2f85RelCartesianOSCVisionFlashSACVisRandCfg(Ur5eRobotiq2f85RelC
         self.scene.insertive_object = variants["scene.insertive_object"]["peg"].replace()
         self.scene.receptive_object = variants["scene.receptive_object"]["peghole"].replace()
         self.scene.robot = EXPLICIT_UR5E_ROBOTIQ_2F85.replace(prim_path="{ENV_REGEX_NS}/Robot")
+        self.scene.robot.spawn = self.scene.robot.spawn.replace(usd_path=VISION_ROBOT_USD)
         fixed = FinetuneEvalEventCfg()
         self.events.randomize_arm_sysid = fixed.randomize_arm_sysid
         self.events.randomize_osc_gains = fixed.randomize_osc_gains
