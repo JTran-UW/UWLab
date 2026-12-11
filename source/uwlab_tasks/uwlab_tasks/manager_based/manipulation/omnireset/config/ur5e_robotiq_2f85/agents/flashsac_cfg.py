@@ -4,11 +4,9 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 from isaaclab.utils import configclass
+from isaaclab_flashsac.rl_cfg import FlashSACActorCfg, FlashSACCriticCfg, FlashSACRunnerCfg
 
-from uwlab_tasks.manager_based.manipulation.push_t.config.panda_stick.agents.flashsac_cfg import (
-    PushT_FlashSACRGBRunnerCfg,
-    PushT_FlashSACStateMSRunnerCfg,
-)
+from uwlab_rl.flashsac import FlashSACDemoAlgorithmCfg, FlashSACRGBAlgorithmCfg
 
 # per action dim: the Newton symmetric PPO expert's p99 |action| (x y z rx ry rz gripper), so ~1% of it clips
 EXPERT_P99_ACTION_BOUNDS = (4.77, 8.78, 8.01, 12.78, 14.39, 9.16, 8.89)
@@ -17,8 +15,72 @@ SYSID_EXPERT_P99_ACTION_BOUNDS = (17.04, 16.88, 27.88, 16.03, 20.52, 6.46, 11.53
 
 
 @configclass
-class OmniReset_FlashSACStateRunnerCfg(PushT_FlashSACStateMSRunnerCfg):
-    """Control: the PushT FlashSAC state recipe unchanged except gamma 0.99, 5% expert demos and per-dim action bounds.
+class FlashSACRGBBaseRunnerCfg(FlashSACRunnerCfg):
+    """Base FlashSAC-RGB recipe: 16 updates of 1024 per step, raw rewards on a [-5, 35] C51 support, gamma 0.97,
+    3-step returns, tau 0.01, actor every 2nd update, alpha 0.01 / target sigma 0.15, cosine LR 3e-4 -> 1.5e-4."""
+
+    logger = "tensorboard"
+    max_iterations = 29297
+    save_interval = 400
+    init_at_random_ep_len = False
+    obs_groups = {"actor": ["image", "state"], "critic": ["image", "state"]}
+    action_bound = "scalar"
+    action_bound_scale = 1.0
+    actor = FlashSACActorCfg(num_blocks=2, hidden_dim=128, log_std_min=-10.0, log_std_max=2.0)
+    critic = FlashSACCriticCfg(num_blocks=2, hidden_dim=256, num_bins=101, min_v=-5.0, max_v=35.0)
+    algorithm = FlashSACRGBAlgorithmCfg(
+        replay_buffer_size=1_024_000,
+        buffer_min_length=10_240,
+        buffer_obs_dtype="float16",
+        num_learning_epochs=1,
+        num_mini_batches=16,
+        mini_batch_size=1024,
+        learning_rate_init=3e-4,
+        learning_rate_peak=3e-4,
+        learning_rate_end=1.5e-4,
+        learning_rate_warmup_steps=0,
+        actor_update_period=2,
+        critic_target_update_tau=0.01,
+        temp_initial_value=0.01,
+        temp_target_sigma=0.15,
+        gamma=0.97,
+        n_steps=3,
+        normalize_reward=False,
+        use_amp=False,
+        expert_ratio=0.2,
+    )
+
+
+@configclass
+class FlashSACStateBaseRunnerCfg(FlashSACRGBBaseRunnerCfg):
+    """The base FlashSAC-RGB recipe on state observations."""
+
+    obs_groups = {"actor": ["policy"], "critic": ["critic"]}
+    algorithm = FlashSACDemoAlgorithmCfg(
+        replay_buffer_size=1_024_000,
+        buffer_min_length=10_240,
+        num_learning_epochs=1,
+        num_mini_batches=16,
+        mini_batch_size=1024,
+        learning_rate_init=3e-4,
+        learning_rate_peak=3e-4,
+        learning_rate_end=1.5e-4,
+        learning_rate_warmup_steps=0,
+        actor_update_period=2,
+        critic_target_update_tau=0.01,
+        temp_initial_value=0.01,
+        temp_target_sigma=0.15,
+        gamma=0.97,
+        n_steps=3,
+        normalize_reward=False,
+        use_amp=False,
+        expert_ratio=0.2,
+    )
+
+
+@configclass
+class OmniReset_FlashSACStateRunnerCfg(FlashSACStateBaseRunnerCfg):
+    """Control: the FlashSAC state recipe unchanged except gamma 0.99, 5% expert demos and per-dim action bounds.
 
     Set ``agent.algorithm.expert_buffer_path``; collect it with scripts/tools/collect_flashsac_expert_buffer.py.
     """
@@ -47,8 +109,8 @@ class OmniReset_FlashSACDinoRunnerCfg(OmniReset_FlashSACStateRunnerCfg):
 
 
 @configclass
-class OmniReset_FlashSACRGBRunnerCfg(PushT_FlashSACRGBRunnerCfg):
-    """The PushT FlashSAC-RGB recipe with the state control's changes: gamma 0.99, 5% expert demos, per-dim bounds.
+class OmniReset_FlashSACRGBRunnerCfg(FlashSACRGBBaseRunnerCfg):
+    """The FlashSAC-RGB recipe with the state control's changes: gamma 0.99, 5% expert demos, per-dim bounds.
 
     Agent input: the stacked front + wrist cameras (``image``, stored as uint8) and the 25-D ``vision_state``.
     """

@@ -116,7 +116,6 @@ from buffers import ImageReplayBuffer, cat_image_samples  # noqa: E402
 from networks.flashsac_actor import FlashSACActor  # noqa: E402
 from networks.flashsac_critic import FlashSACQNetwork  # noqa: E402
 from networks.flashsac_utils import FlashSACEncoder  # noqa: E402
-from push_t_vision_env import PushTVisionVecEnv, extend_episode_length  # noqa: E402
 from vision_env import IMAGE_KEYS, UWLabVisionVecEnv  # noqa: E402
 
 
@@ -192,9 +191,6 @@ def main(env_cfg, agent_cfg) -> None:
     env_cfg.seed = args.seed
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
-    push_t = args.task.startswith("PushT-")
-    if push_t:
-        extend_episode_length(env_cfg, args.horizon)
     if args.sgs:
         env_cfg.events.reset_from_reset_states.params["sgs"] = dict(
             history=args.sgs_history, target=args.sgs_target, kappa=args.sgs_kappa,
@@ -217,8 +213,7 @@ def main(env_cfg, agent_cfg) -> None:
         bc_runner.load(retrieve_file_path(args.bc_expert))
         bc_policy = bc_runner.get_inference_policy(device=gym_env.unwrapped.device)
         print(f"[bc] expert {args.bc_expert}, coef {args.bc_coef}", flush=True)
-    env_cls = PushTVisionVecEnv if push_t else UWLabVisionVecEnv
-    envs = env_cls(gym_env, args.horizon, args.action_scale, args.state_group)
+    envs = UWLabVisionVecEnv(gym_env, args.horizon, args.action_scale, args.state_group)
     envs.blank_images = args.blank_images
     device = envs.device
     full_state_dim = envs.single_observation_space["state"].shape[-1]
@@ -435,7 +430,7 @@ def main(env_cfg, agent_cfg) -> None:
         os.replace(path + ".tmp", path)
         print(f"[flashsac_rgb] saved {path}", flush=True)
 
-    reset_types = [] if push_t else env_cfg.events.reset_from_reset_states.params["reset_types"]
+    reset_types = env_cfg.events.reset_from_reset_states.params["reset_types"]
 
     def per_type_success(final_info):
         s, tid = final_info["episode"]["success_once"].float(), final_info["task_id"]

@@ -91,14 +91,6 @@ def main(env_cfg, fs_cfg):
     expert_cfg = load_cfg_from_registry(args.task, args.expert_agent)
     if fs_alg is not None:
         pass
-    elif expert_cfg.class_name == "OffPolicyRunner":
-        # rsl_rl SAC is not in the pinned rsl_rl (uw-v5.4.2); it needs the off-policy branch
-        from rsl_rl.runners import OffPolicyRunner
-
-        # inference only: a token replay buffer (the training one would hold every obs group, images included)
-        expert_cfg.algorithm.replay_buffer_size = 2 * args.num_envs
-        runner = OffPolicyRunner(env, expert_cfg.to_dict(), log_dir=None, device=dev)
-        runner.load(args.checkpoint, load_cfg={"actor": True})
     else:
         expert_cfg = handle_deprecated_rsl_rl_cfg(expert_cfg, metadata.version("rsl-rl-lib"))
         runner = OnPolicyRunner(env, expert_cfg.to_dict(), log_dir=None, device=dev)
@@ -107,9 +99,7 @@ def main(env_cfg, fs_cfg):
         policy = runner.get_inference_policy(device=dev)
     # experts act in env units; FlashSAC stores policy actions, which the wrapper applies as clamp(a, -1, 1) * scale
     action_scale = env.action_scale
-    cmd = base_env.command_manager.get_term("task_command") if "task_command" in base_env.command_manager.active_terms else None
-    if cmd is None:
-        from uwlab_tasks.manager_based.manipulation.push_t.mdp import maniskill
+    cmd = base_env.command_manager.get_term("task_command")
 
     obs = env.get_observations()
     buffer = None
@@ -147,10 +137,7 @@ def main(env_cfg, fs_cfg):
         next_obs, rew, dones, extras = env.step(actions)
         # success_once per episode (also for tasks where success does not terminate); read before the reset
         # inside step() would hide it, so use the success term's pre-reset value when it terminates
-        if cmd is not None:
-            success = cmd.orientation_aligned & cmd.position_aligned
-        else:
-            success = maniskill.intersection_success(base_env) | base_env.termination_manager.get_term("success")
+        success = cmd.orientation_aligned & cmd.position_aligned
         ep_len += 1
         done_ids = dones.bool()
         n_ep += int(done_ids.sum())

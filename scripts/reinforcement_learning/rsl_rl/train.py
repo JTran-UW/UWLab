@@ -131,9 +131,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     )
 
     # make config compatible with installed rsl-rl version
-    # the deprecation shim targets on-policy model cfgs; the off-policy (SAC) cfg is already in the 5.x layout
-    if agent_cfg.class_name != "OffPolicyRunner":
-        agent_cfg = cli_args.sanitize_rsl_rl_cfg(agent_cfg)
+    agent_cfg = cli_args.sanitize_rsl_rl_cfg(agent_cfg)
 
     # set the environment seed
     # note: certain randomizations occur in the environment initialization so we set the seed here
@@ -206,12 +204,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         env = gym.wrappers.RecordVideo(env, **video_kwargs)
 
     # wrap around environment for rsl-rl
-    if agent_cfg.class_name == "OffPolicyRunner":
-        from uwlab_rl.rsl_rl.off_policy_vecenv_wrapper import RslRlOffPolicyVecEnvWrapper
-
-        env = RslRlOffPolicyVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
-    else:
-        env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
+    env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
     apply_newton_env_guards(env)
 
     # create runner from rsl-rl
@@ -219,11 +212,6 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
     elif agent_cfg.class_name == "DistillationRunner":
         runner = DistillationRunner(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
-    elif agent_cfg.class_name == "OffPolicyRunner":
-        # rsl_rl SAC is not in the pinned rsl_rl (uw-v5.4.2); it needs the off-policy branch
-        from rsl_rl.runners import OffPolicyRunner
-
-        runner = OffPolicyRunner(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
     else:
         raise ValueError(f"Unsupported runner class: {agent_cfg.class_name}")
     # write git state to logs
