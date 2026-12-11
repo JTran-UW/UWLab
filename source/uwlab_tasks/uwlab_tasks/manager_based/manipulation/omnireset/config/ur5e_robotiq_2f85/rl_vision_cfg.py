@@ -141,29 +141,6 @@ class Vision3CamSceneCfg(VisionSceneCfg):
     )
 
 
-@configclass
-class Vision3CamImageObsCfg(VisionImageObsCfg):
-    side = ObsTerm(func=grayscale_image, params={"sensor_cfg": SceneEntityCfg("side_camera")})
-
-
-@configclass
-class Vision3CamObservationsCfg(VisionObservationsCfg):
-    camera: Vision3CamImageObsCfg = Vision3CamImageObsCfg()
-
-
-@configclass
-class Ur5eRobotiq2f85RelCartesianOSCVision3CamCfg(Ur5eRobotiq2f85RelCartesianOSCVisionCfg):
-    """Front + side + wrist cameras (the RGB data-collection set) at 64x64 grayscale."""
-
-    scene: Vision3CamSceneCfg = Vision3CamSceneCfg(num_envs=1024, env_spacing=1.5)
-    observations: Vision3CamObservationsCfg = Vision3CamObservationsCfg()
-
-    def __post_init__(self):
-        super().__post_init__()
-        cam = self.scene.side_camera
-        cam.renderer_cfg = MultiBackendRendererCfg(isaacsim_rtx=cam.renderer_cfg)
-
-
 # Symmetry declarations of the jtran-uw main-branch assets the symmetry-invariant PPO expert was trained with.
 
 
@@ -173,11 +150,6 @@ SymExpertPolicyObsCfg = SymmetryObsCfg
 
 @configclass
 class VisionSymObservationsCfg(VisionObservationsCfg):
-    policy: SymExpertPolicyObsCfg = SymExpertPolicyObsCfg()
-
-
-@configclass
-class Vision3CamSymObservationsCfg(Vision3CamObservationsCfg):
     policy: SymExpertPolicyObsCfg = SymExpertPolicyObsCfg()
 
 
@@ -849,11 +821,6 @@ class Ur5eRobotiq2f85RelCartesianOSCVisionDino3OODCfg(Ur5eRobotiq2f85RelCartesia
     def __post_init__(self):
         super().__post_init__()
         add_ood_visual_events(self)
-
-
-@configclass
-class Ur5eRobotiq2f85RelCartesianOSCVision3CamSymCfg(Ur5eRobotiq2f85RelCartesianOSCVision3CamCfg):
-    observations: Vision3CamSymObservationsCfg = Vision3CamSymObservationsCfg()
 
 
 WRIST_SIDE = ("side_camera", "wrist_camera")
