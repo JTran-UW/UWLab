@@ -317,6 +317,17 @@ def binary_force_contact(
     return contact.unsqueeze(-1)  # (N, 1)
 
 
+def position_difference_in_frame(
+    env: ManagerBasedEnv, target_asset_cfg: SceneEntityCfg, origin_asset_cfg: SceneEntityCfg, frame_cfg: SceneEntityCfg
+) -> torch.Tensor:
+    """Target root position minus origin root position, expressed in the frame of ``frame_cfg`` (e.g. the wrist)."""
+    frame: RigidObject | Articulation = env.scene[frame_cfg.name]
+    idx = 0 if isinstance(frame_cfg.body_ids, slice) else frame_cfg.body_ids[0]
+    target_pos = env.scene[target_asset_cfg.name].data.body_link_pos_w.torch[:, 0]
+    origin_pos = env.scene[origin_asset_cfg.name].data.body_link_pos_w.torch[:, 0]
+    return math_utils.quat_apply_inverse(frame.data.body_link_quat_w.torch[:, idx], target_pos - origin_pos)
+
+
 class ObjectsPointCloud(ManagerTermBase):
     """Points on several objects' collider meshes, posed every step, in a reference frame. Output (E, sum n, 4):
     xyz plus a per-object label channel (e.g. -1 insertive, +1 receptive).

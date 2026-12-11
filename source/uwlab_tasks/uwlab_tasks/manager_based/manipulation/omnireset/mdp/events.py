@@ -39,6 +39,7 @@ from uwlab.envs.mdp.actions.actions_cfg import DifferentialInverseKinematicsActi
 from uwlab_tasks.manager_based.manipulation.omnireset.mdp import utils
 
 from ..assembly_keypoints import Offset
+from .rolling_mean import RollingMean
 from .success_monitor_cfg import SuccessMonitorCfg
 
 
@@ -1096,6 +1097,43 @@ class MultiResetManager(ManagerTermBase):
 
         self.task_id = torch.randint(0, self.num_tasks, (self.num_envs,), device=self.device)
 
+        # copy of what this term writes to extras["log"]: _reset_idx replaces that dict after the reset events run,
+        # so the reset_event_log curriculum term re-emits it
+        self.last_log: dict[str, float] = {}
+
+        # expert envs (every k-th env) execute a state expert's actions (FlashSACDemo.set_expert_envs reads this mask);
+        # their end-of-episode success is logged apart from the policy envs'
+        every = int(cfg.params.get("expert_env_every", 0) or 0)
+        self.expert_mask = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        if every > 0:
+            self.expert_mask = torch.arange(self.num_envs, device=self.device) % every == 0
+        self.split_success = (
+            {
+                name: RollingMean(int(m.sum()), self.device)
+                for name, m in (("policy_env", ~self.expert_mask), ("expert_env", self.expert_mask))
+            }
+            if every > 0
+            else {}
+        )
+
+    def _log_split_success(self, env_ids: torch.Tensor) -> None:
+        """End-of-episode success of the policy envs and the expert envs, each a rolling mean over its last
+        (number of envs in the group) finished episodes. Reads the task_command metric the env logs as
+        Metrics/task_command/end_of_episode_success_rate, before the command term resets it."""
+        cmd = self._env.command_manager.get_term("task_command")
+        finished = self._env.episode_length_buf[env_ids] > 0
+        values = cmd.metrics["end_of_episode_success_rate"][env_ids]
+        is_expert = self.expert_mask[env_ids]
+        log = {}
+        for name, sel in (("policy_env", finished & ~is_expert), ("expert_env", finished & is_expert)):
+            rolling = self.split_success[name]
+            rolling.push(values[sel])
+            if rolling.filled:
+                log[f"Metrics/{name}_end_of_episode_success_rate"] = rolling.mean()
+        if log:
+            self._env.extras.setdefault("log", {}).update(log)
+            self.last_log.update(log)
+
     def __call__(
         self,
         env: ManagerBasedEnv,
@@ -1104,25 +1142,32 @@ class MultiResetManager(ManagerTermBase):
         reset_types: list[str],
         probs: list[float],
         success: str | None = None,
+        expert_env_every: int = 0,
     ) -> None:
         if env_ids is None:
             env_ids = torch.arange(self.num_envs, device=self._env.device)
+        if self.split_success:
+            self._log_split_success(env_ids)
 
         # Log current data
         if success is not None:
             success_mask = torch.where(eval(success)[env_ids], 1.0, 0.0)
-            self.success_monitor.success_update(self.task_id[env_ids], success_mask)
+            train = ~self.expert_mask[env_ids]  # training envs only
+            if train.any():
+                self.success_monitor.success_update(self.task_id[env_ids][train], success_mask[train])
 
             # Log metrics for each task
             success_rates = self.success_monitor.get_success_rate()
             if "log" not in self._env.extras:
                 self._env.extras["log"] = {}
             for task_idx in range(self.num_tasks):
-                self._env.extras["log"].update({
+                task_log = {
                     f"Metrics/task_{task_idx}_success_rate": success_rates[task_idx].item(),
                     f"Metrics/task_{task_idx}_prob": self.probs[task_idx].item(),
                     f"Metrics/task_{task_idx}_normalized_prob": self.probs[task_idx].item(),
-                })
+                }
+                self._env.extras["log"].update(task_log)
+                self.last_log.update(task_log)
 
             # Log episode length at reset
             ep_lengths = self._env.episode_length_buf[env_ids].float()
@@ -1217,6 +1262,12 @@ class MultiResetManager(ManagerTermBase):
         # write data to simulation to make sure initial state is set
         # this propagates the joint targets to the simulation
         self._env.scene.write_data_to_sim()
+
+
+def reset_event_log(env, env_ids, term_name: str = "reset_from_reset_states") -> dict[str, float] | None:
+    """Curriculum term: the last metrics the ``MultiResetManager`` reset event logged (logged as ``Curriculum/...``)."""
+    log = getattr(env.event_manager.get_term_cfg(term_name).func, "last_log", None)
+    return dict(log) if log else None
 
 
 def sample_state_data_set(episode_data: dict, idx: torch.Tensor, device: torch.device) -> dict:
