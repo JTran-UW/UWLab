@@ -110,7 +110,7 @@ torch.set_float32_matmul_precision("high")
 
 
 def _install_eval_tracker(env, k: int) -> None:
-    """Per-env success (aligned on a non-terminating step, as eval_success.py) printed when episodes end: [eval] for the
+    """Per-env success (aligned on a non-terminating step) printed when episodes end: [eval] for the
     last k (deterministic) envs, [train_success] for the training envs."""
     base = env.unwrapped
     cmd = base.command_manager.get_term("task_command")
